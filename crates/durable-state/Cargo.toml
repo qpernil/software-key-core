@@ -1,0 +1,12 @@
+[package]
+name = "durable-state"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Unix state-file locking, atomic replacement, and durable mutation scheduling"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

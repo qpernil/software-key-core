@@ -1,10 +1,14 @@
 # software-key-core
 
-`software-key-core` provides protocol-neutral software key operations and
-optional durable-state mechanics shared by security-token providers and device
-emulators.
+This repository contains two independently usable workspace crates shared by
+security-token providers and device emulators:
 
-The crate owns reusable RSA, elliptic-curve, Ed25519 and X25519 key generation,
+| Crate | Responsibility |
+| --- | --- |
+| `software-key-core` | Protocol-neutral software keys, cryptographic constructions, and optional X.509 adapters. |
+| [`durable-state`](crates/durable-state/README.md) | Unix file locking, atomic replacement, and durable mutation scheduling. No cryptographic dependency. |
+
+The `software-key-core` crate owns reusable RSA, elliptic-curve, Ed25519 and X25519 key generation,
 public-key projection, signing, verification and raw key agreement. Its
 symmetric adapters cover AES and Triple-DES, while its construction APIs cover
 CBC, CTR, CMAC, CCM, GCM/GMAC, PKCS #7 padding, RFC 3394 key wrap and RFC 5649
@@ -160,17 +164,12 @@ seeds, scalars, RSA components, and PKCS#8 are boundary representations only.
 Private key allocations are zeroized on final-owner drop, and exported private
 bytes are returned in zeroizing buffers.
 
-The opt-in Unix `state-persistence` feature provides an exclusive state-file
-lock, atomic mode-`0600` replacement with file and directory sync, and a
-background coordinator for immediate or batched writes, flushes, and failure
-reporting. Callers supply the state path and encoder, or use
-`StatePersistence::start_with_writer` to supply a durable writer for a batch of
-independent records. A successful writer must complete every write in its
-snapshot before acknowledging the corresponding mutation epochs. Callers retain
-the serialized format, state-file naming, restoration and factory policy,
-mutation decisions, and device lifecycle. The lock guard explicitly releases the kernel lock on
-drop, so a descriptor inherited during subprocess creation cannot delay state
-reopening after shutdown. The separate lock file remains on disk.
+Generic Unix persistence mechanics belong to the independent
+[`durable-state`](crates/durable-state/README.md) workspace crate. Device cores
+depend on it directly for exclusive ownership, atomic writes, and immediate or
+batched persistence. State formats, restoration, mutation policy, and device
+lifecycle remain with consumers. `software-key-core` has no persistence
+dependency or feature.
 
 The crate does not own device- or protocol-specific identifiers and encodings,
 PKCS #11 types, device authorization, object lifecycle, transport framing,
@@ -204,19 +203,20 @@ are not published. Review these exceptions when compatible stable releases
 become available. Update shared dependency versions in the consumer lockfiles
 and validate with `--locked`, including known-answer tests and Rust 1.95 checks.
 
-Run the standalone test suite with:
+Run the workspace test suite with:
 
 ```console
-cargo test --locked
-cargo test --locked kat_
+cargo test --workspace --locked
+cargo test --locked -p software-key-core kat_
+cargo test --locked -p durable-state
 ```
 
 The [published known-answer test coverage](docs/known-answer-tests.md) includes
 FIPS 203/204 for every parameter set, NIST SHA/Triple-DES and Wycheproof
 classical signature, agreement, MAC, KDF, AEAD and key-wrap corpora.
 
-The crate is not currently published. Consumers should continue using the
-local path until repository and release metadata are established.
+The crates are not currently published. Consumers use local paths to the
+appropriate workspace package.
 
 The current cross-project ownership review is recorded in the
 [cryptographic-construction audit](docs/cryptographic-construction-audit.md).

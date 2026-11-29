@@ -1,4 +1,8 @@
 //! Unix state-file locking, atomic replacement, and durable mutation scheduling.
+//!
+//! Callers own serialization, restoration, mutation policy, and device lifecycle.
+
+#![cfg(unix)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -480,10 +484,8 @@ mod tests {
 
     #[test]
     fn state_lock_excludes_another_owner_and_survives_as_a_file() {
-        let directory = std::env::temp_dir().join(format!(
-            "software-key-core-state-lock-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("durable-state-lock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir(&directory).unwrap();
         let path = directory.join("device.lock");
@@ -506,7 +508,7 @@ mod tests {
         use std::os::fd::FromRawFd;
 
         let directory = std::env::temp_dir().join(format!(
-            "software-key-core-state-lock-inherited-{}",
+            "durable-state-lock-inherited-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&directory);
@@ -536,10 +538,8 @@ mod tests {
 
     #[test]
     fn state_lock_does_not_follow_symlinks() {
-        let directory = std::env::temp_dir().join(format!(
-            "software-key-core-state-lock-symlink-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("durable-state-lock-symlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir(&directory).unwrap();
         let target = directory.join("target");
