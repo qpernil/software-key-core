@@ -1,20 +1,40 @@
 # durable-state
 
-`durable-state` supplies Unix state-file locking, atomic file replacement, and
+`durable-state` supplies atomic file publication, Unix state-file locking, and
 background persistence scheduling. It is a separate crate in the
 `software-key-core` workspace and has no dependency on the cryptographic crate.
-Its only external dependency is `libc` on Unix. The persistence API is available
-on Unix-family targets.
+Its only external dependency is `libc` on Unix. File publication is portable;
+state locking and background scheduling are available on Unix-family targets.
 
-## Ownership and durability
+## File publication
+
+- `publish_file` exclusively creates a temporary file beside the destination,
+  writes and syncs the complete bytes, closes the file, and publishes it. A
+  `PublishMode::Replace` rename replaces a mutable file. `PublishMode::CreateNew`
+  uses a hard link and returns `AlreadyExists` without overwriting an existing
+  entry; it requires filesystem hard-link support. Temporary files use the
+  `.durable-state-<pid>-<counter>.tmp` pattern and are cleaned up on failure.
+- `FilePermissions::Private` requests mode `0600` on Unix.
+  `FilePermissions::Default` uses ordinary OS file-creation permissions, including
+  the process umask on Unix. Other platforms use inherited filesystem ACLs.
+- Publication and `sync_directory` sync the containing directory on Unix.
+  Non-Unix targets sync file contents without a directory-entry durability
+  guarantee. Callers must control the containing directory and supply their own
+  validation, conflict handling, and locking policy.
+- A failure after publication can leave a complete destination visible without
+  acknowledging durability. A failed no-overwrite write leaves conflict
+  decisions to its caller. A caller accepting a competing file can call
+  `sync_directory` before acknowledging that file's directory entry.
+- `replace_file_atomically` retains the device-writer API: replacement with
+  private permissions and the platform guarantees above. Unix device owners
+  keep the directory private and hold the appropriate `StateLock`.
+
+## State ownership and scheduling
 
 - `StateLock` acquires a nonblocking exclusive lock on a separate mode-`0600`
   lock file. Hold it from before state restoration until after the final writer
   shutdown. Dropping the guard explicitly releases the kernel lock, including
   when a subprocess has inherited a descriptor. The lock file remains on disk.
-- `replace_file_atomically` writes a mode-`0600` temporary file, syncs it, renames
-  it over one state file, and syncs the containing directory. The caller keeps
-  that directory private and holds the appropriate `StateLock`.
 - `StatePersistence` owns a state value and a background writer. Immediate mode
   waits for a recorded mutation to persist; batched mode schedules writes from
   the first pending mutation. Handles expose mutation receipts, health checks,
@@ -38,6 +58,8 @@ provides filesystem durability mechanics rather than encrypted storage.
 applet records. `virtual-yubihsm-core` uses the same mechanics in its optional
 `persistent-runtime`. Those APIs serve USB workers, the YubiHSM I2C frontend,
 pkcs11rs's persistent embedded YubiKeys, and connector-hosted virtual YubiHSMs.
+The provider also uses file publication directly for immutable local objects,
+software-token header generations, and YubiHSM device-trust records.
 
 Sibling repositories depend directly on this package:
 
@@ -56,6 +78,10 @@ From the repository root:
 cargo test --locked -p durable-state
 ```
 
-Tests cover exclusive ownership, inherited-descriptor release, symlink
-rejection, batching, mutations during writes, immediate acknowledgements,
-failure propagation, and final shutdown flushing.
+Tests cover concurrent no-overwrite publication, complete-image replacement,
+file permissions, partial-write and sync failures, temporary-file cleanup, and
+file/directory sync ordering. Unix tests also cover exclusive ownership,
+inherited-descriptor release, symlink rejection, batching, mutations during
+writes, immediate acknowledgements, failure propagation, and shutdown flushing.
+These tests verify the publication protocol rather than every filesystem's
+behavior during physical power loss.

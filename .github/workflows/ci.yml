@@ -55,3 +55,13 @@ jobs:
 
       - name: Check iOS Simulator build
         run: cargo check --workspace --locked --all-features --target aarch64-apple-ios-sim
+
+  windows-file-publication:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Test portable file publication
+        run: cargo test --locked -p durable-state

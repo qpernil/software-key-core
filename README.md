@@ -6,7 +6,7 @@ security-token providers and device emulators:
 | Crate | Responsibility |
 | --- | --- |
 | `software-key-core` | Protocol-neutral software keys, cryptographic constructions, and optional X.509 adapters. |
-| [`durable-state`](crates/durable-state/README.md) | Unix file locking, atomic replacement, and durable mutation scheduling. No cryptographic dependency. |
+| [`durable-state`](crates/durable-state/README.md) | Portable atomic file publication, Unix file locking, and durable mutation scheduling. No cryptographic dependency. |
 
 The `software-key-core` crate owns reusable RSA, elliptic-curve, Ed25519 and X25519 key generation,
 public-key projection, signing, verification and raw key agreement. Its
@@ -164,10 +164,12 @@ seeds, scalars, RSA components, and PKCS#8 are boundary representations only.
 Private key allocations are zeroized on final-owner drop, and exported private
 bytes are returned in zeroizing buffers.
 
-Generic Unix persistence mechanics belong to the independent
+Generic filesystem persistence mechanics belong to the independent
 [`durable-state`](crates/durable-state/README.md) workspace crate. Device cores
 depend on it directly for exclusive ownership, atomic writes, and immediate or
-batched persistence. State formats, restoration, mutation policy, and device
+batched persistence. The provider also uses its portable file-publication helpers
+for local objects, software-token headers, and device-trust records. State
+formats, restoration, mutation policy, and device
 lifecycle remain with consumers. `software-key-core` has no persistence
 dependency or feature.
 
