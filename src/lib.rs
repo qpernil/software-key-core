@@ -14,6 +14,7 @@ pub mod brainpool512;
 pub mod certificate_chain;
 #[cfg(feature = "x509-signing")]
 pub mod certificate_signing;
+pub mod composite_ml_dsa;
 pub mod counter_kdf;
 pub mod digest;
 pub mod hybrid_kem;
@@ -48,6 +49,7 @@ mod zeroization_tests {
         assert_zeroize_on_drop::<MlDsaPrivateKey>();
         assert_zeroize_on_drop::<MlKemPrivateKey>();
         assert_zeroize_on_drop::<HybridKemPrivateKey>();
+        assert_zeroize_on_drop::<crate::composite_ml_dsa::CompositeMlDsaPrivateKey>();
         assert_zeroize_on_drop::<SoftwarePrivateKey>();
     }
 }

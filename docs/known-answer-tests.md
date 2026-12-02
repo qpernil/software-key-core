@@ -10,6 +10,7 @@ standard vectors. Both shared-core CI and pkcs11rs CI run these KATs.
 
 | Source and operation | Cases | Coverage |
 | --- | ---: | --- |
+| RFC 10073 Appendix E | 3 profiles | Six published signatures (empty/nonempty contexts), public/private/PKCS #8/SPKI encodings, three self-signed certificates; regenerated signatures and component corruption |
 | NIST FIPS 204 key generation | 75 | ML-DSA-44/65/87; complete public and expanded private encodings |
 | NIST FIPS 204 signature generation | 168 | All parameter sets; pure and supported SHA-2/SHA-3/SHAKE prehashes; deterministic and supplied randomizers; byte-exact signatures |
 | NIST FIPS 204 signature verification | 82 | All parameter sets; valid and invalid signatures and contexts |
@@ -63,3 +64,17 @@ check the complete output. SHA-512/224, SHA-512/256, bit-oriented hashing,
 Monte Carlo repetitions, interleaved TDES and unimplemented cipher modes are
 excluded. Test coverage is algorithm regression evidence, not FIPS module
 certification or CAVP validation.
+
+## Composite ML-DSA fixture
+
+`tests/vectors/rfc10073.json` selects the three implemented ECDSA profiles from
+[RFC 10073 Appendix E](https://www.rfc-editor.org/rfc/rfc10073.html#appendix-E).
+The source is the RFC-referenced `src/testvectors.json` at
+[lamps-wg/draft-composite-sigs commit f0627ab](https://github.com/lamps-wg/draft-composite-sigs/blob/f0627ab/src/testvectors.json).
+The base64 message, context, keys, signatures and certificates are preserved
+without alteration. Only the unsupported profiles are omitted. The source
+vectors are RFC code components under the Revised BSD terms in RFC 10073.
+The signature tests verify the published ECDSA signatures; regenerated signatures
+are checked by verification because the reference ECDSA randomizers are not
+provided. These are independent interoperability checks, not byte-exact
+signature-generation answers.

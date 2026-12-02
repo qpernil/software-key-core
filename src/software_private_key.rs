@@ -5,8 +5,9 @@
 //! remain with callers.
 
 use crate::{
-    hybrid_kem::HybridKemPrivateKey, post_quantum::MlKemPrivateKey,
-    software_key_agreement::SoftwareMontgomeryKey, software_signing::SoftwareSigningKey,
+    composite_ml_dsa::CompositeMlDsaPrivateKey, hybrid_kem::HybridKemPrivateKey,
+    post_quantum::MlKemPrivateKey, software_key_agreement::SoftwareMontgomeryKey,
+    software_signing::SoftwareSigningKey,
 };
 use std::fmt;
 use zeroize::ZeroizeOnDrop;
@@ -18,6 +19,7 @@ pub enum SoftwarePrivateKey {
     Montgomery(SoftwareMontgomeryKey),
     MlKem(MlKemPrivateKey),
     HybridKem(HybridKemPrivateKey),
+    CompositeMlDsa(CompositeMlDsaPrivateKey),
 }
 
 // Every variant owns a typed key whose secret state is cleared on drop.
@@ -32,6 +34,9 @@ impl fmt::Debug for SoftwarePrivateKey {
                 .debug_struct("MlKem")
                 .field("parameter_set", &key.parameter_set())
                 .finish_non_exhaustive(),
+            Self::CompositeMlDsa(key) => {
+                formatter.debug_tuple("CompositeMlDsa").field(key).finish()
+            }
             Self::HybridKem(key) => formatter
                 .debug_struct("HybridKem")
                 .field("construction", &key.construction())
@@ -55,6 +60,12 @@ impl From<SoftwareMontgomeryKey> for SoftwarePrivateKey {
 impl From<MlKemPrivateKey> for SoftwarePrivateKey {
     fn from(key: MlKemPrivateKey) -> Self {
         Self::MlKem(key)
+    }
+}
+
+impl From<CompositeMlDsaPrivateKey> for SoftwarePrivateKey {
+    fn from(key: CompositeMlDsaPrivateKey) -> Self {
+        Self::CompositeMlDsa(key)
     }
 }
 

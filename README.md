@@ -129,6 +129,27 @@ as a separately usable key. Official draft-04 vectors cover all three
 constructions, alongside malformed-point, non-contributory-X25519, and
 cross-construction rejection tests.
 
+The `composite_ml_dsa` module implements RFC 10073's MLDSA44-ECDSA-P256-SHA256,
+MLDSA65-ECDSA-P384-SHA512 and MLDSA87-ECDSA-P384-SHA512 constructions. Each
+private object owns independently generated component keys; no API projects a
+standalone component key. Public values concatenate the FIPS 204 public key and
+uncompressed EC point. Private values concatenate the 32-byte ML-DSA seed and
+DER ECPrivateKey with its named curve and without its publicKey field. Composite
+PKCS #8 and SPKI use the RFC's standard OIDs and absent parameters.
+
+Signing forms the RFC's message representative from the fixed prefix, suite
+label, application context and PH(M). Pure ML-DSA signs that representative
+with the suite label as its FIPS context; ECDSA signs the same representative.
+Verification requires both component signatures. The signature encoding is the
+fixed-width ML-DSA signature followed by a variable-length DER ECDSA signature;
+`signature_max_length` is a buffer-sizing upper bound. The prehashed entry
+points accept exactly the suite's PH(M) length and preserve the same domain
+separation. ML-DSA hedging follows the caller's selected policy; ECDSA uses
+deterministic signing. Typed component keys are cached and zeroize on final-owner
+drop. RFC Appendix E signatures, private encodings, SPKI and self-signed
+certificates are tested offline for all three constructions, with both empty
+and nonempty contexts and rejection of corruption in either signature.
+
 The optional `x509-signing` feature provides standard SubjectPublicKeyInfo
 projection and X.509 certificate-signing adapters for software keys, including
 ML-DSA certificate signatures. Callers
