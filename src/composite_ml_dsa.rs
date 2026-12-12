@@ -10,6 +10,7 @@ use crate::{
         MlDsaError, MlDsaParameterSet, MlDsaPrivateKey, MlDsaRandomization,
         validate_ml_dsa_public_key, verify_ml_dsa,
     },
+    software_signing::checked_ed25519_verifying_key,
 };
 use ml_dsa::pkcs8::{
     AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef,
@@ -30,14 +31,20 @@ pub enum CompositeMlDsaConstruction {
     MlDsa44P256,
     MlDsa65P384,
     MlDsa87P384,
+    MlDsa44Ed25519,
 }
 
 impl CompositeMlDsaConstruction {
-    pub const ALL: [Self; 3] = [Self::MlDsa44P256, Self::MlDsa65P384, Self::MlDsa87P384];
+    pub const ALL: [Self; 4] = [
+        Self::MlDsa44P256,
+        Self::MlDsa65P384,
+        Self::MlDsa87P384,
+        Self::MlDsa44Ed25519,
+    ];
 
     pub const fn ml_dsa(self) -> MlDsaParameterSet {
         match self {
-            Self::MlDsa44P256 => MlDsaParameterSet::MlDsa44,
+            Self::MlDsa44P256 | Self::MlDsa44Ed25519 => MlDsaParameterSet::MlDsa44,
             Self::MlDsa65P384 => MlDsaParameterSet::MlDsa65,
             Self::MlDsa87P384 => MlDsaParameterSet::MlDsa87,
         }
@@ -46,7 +53,7 @@ impl CompositeMlDsaConstruction {
     pub const fn prehash(self) -> HashAlgorithm {
         match self {
             Self::MlDsa44P256 => HashAlgorithm::Sha256,
-            Self::MlDsa65P384 | Self::MlDsa87P384 => HashAlgorithm::Sha512,
+            Self::MlDsa65P384 | Self::MlDsa87P384 | Self::MlDsa44Ed25519 => HashAlgorithm::Sha512,
         }
     }
 
@@ -55,6 +62,7 @@ impl CompositeMlDsaConstruction {
             Self::MlDsa44P256 => b"COMPSIG-MLDSA44-ECDSA-P256-SHA256",
             Self::MlDsa65P384 => b"COMPSIG-MLDSA65-ECDSA-P384-SHA512",
             Self::MlDsa87P384 => b"COMPSIG-MLDSA87-ECDSA-P384-SHA512",
+            Self::MlDsa44Ed25519 => b"COMPSIG-MLDSA44-Ed25519-SHA512",
         }
     }
 
@@ -63,6 +71,7 @@ impl CompositeMlDsaConstruction {
             Self::MlDsa44P256 => "1.3.6.1.5.5.7.6.40",
             Self::MlDsa65P384 => "1.3.6.1.5.5.7.6.46",
             Self::MlDsa87P384 => "1.3.6.1.5.5.7.6.49",
+            Self::MlDsa44Ed25519 => "1.3.6.1.5.5.7.6.39",
         })
     }
 
@@ -72,32 +81,44 @@ impl CompositeMlDsaConstruction {
             .find(|construction| construction.oid() == oid)
     }
 
-    const fn curve_oid(self) -> ObjectIdentifier {
-        ObjectIdentifier::new_unwrap(match self {
-            Self::MlDsa44P256 => "1.2.840.10045.3.1.7",
-            Self::MlDsa65P384 | Self::MlDsa87P384 => "1.3.132.0.34",
-        })
+    const fn ecdsa_curve_oid(self) -> Option<ObjectIdentifier> {
+        match self {
+            Self::MlDsa44P256 => Some(ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7")),
+            Self::MlDsa65P384 | Self::MlDsa87P384 => {
+                Some(ObjectIdentifier::new_unwrap("1.3.132.0.34"))
+            }
+            Self::MlDsa44Ed25519 => None,
+        }
     }
 
     const fn scalar_length(self) -> usize {
         match self {
-            Self::MlDsa44P256 => 32,
+            Self::MlDsa44P256 | Self::MlDsa44Ed25519 => 32,
             _ => 48,
         }
     }
 
     pub const fn public_key_length(self) -> usize {
-        self.ml_dsa().public_key_length() + 1 + 2 * self.scalar_length()
+        let traditional_length = match self {
+            Self::MlDsa44Ed25519 => 32,
+            _ => 1 + 2 * self.scalar_length(),
+        };
+        self.ml_dsa().public_key_length() + traditional_length
     }
 
-    /// ECDSA uses variable-length DER; buffer queries return this upper bound.
+    /// The ECDSA component uses variable-length DER; Ed25519 uses 64 bytes.
     pub const fn signature_max_length(self) -> usize {
-        self.ml_dsa().signature_length() + 2 * self.scalar_length() + 8
+        let traditional_length = match self {
+            Self::MlDsa44Ed25519 => 64,
+            _ => 2 * self.scalar_length() + 8,
+        };
+        self.ml_dsa().signature_length() + traditional_length
     }
 
     pub const fn private_key_length(self) -> usize {
         match self {
             Self::MlDsa44P256 => 83,
+            Self::MlDsa44Ed25519 => 64,
             _ => 96,
         }
     }
@@ -131,6 +152,7 @@ impl From<MlDsaError> for CompositeMlDsaError {
 enum TraditionalPrivate {
     P256(p256::ecdsa::SigningKey),
     P384(p384::ecdsa::SigningKey),
+    Ed25519(ed25519_dalek::SigningKey),
 }
 
 struct Components {
@@ -158,15 +180,25 @@ impl fmt::Debug for CompositeMlDsaPrivateKey {
 impl CompositeMlDsaPrivateKey {
     pub fn generate(construction: CompositeMlDsaConstruction) -> Result<Self, CompositeMlDsaError> {
         let ml_dsa = MlDsaPrivateKey::generate(construction.ml_dsa())?;
-        // Independent, fresh ECDSA scalar, using the curve crate's rejection check.
-        let mut scalar = Zeroizing::new(vec![0u8; construction.scalar_length()]);
+        // The traditional key is generated independently of the ML-DSA seed.
+        let mut secret = Zeroizing::new(vec![0u8; construction.scalar_length()]);
         let traditional = loop {
-            getrandom::fill(&mut scalar).map_err(|_| CompositeMlDsaError::RandomnessUnavailable)?;
+            getrandom::fill(&mut secret).map_err(|_| CompositeMlDsaError::RandomnessUnavailable)?;
             let key = match construction {
                 CompositeMlDsaConstruction::MlDsa44P256 => {
-                    p256::ecdsa::SigningKey::from_slice(&scalar).map(TraditionalPrivate::P256)
+                    p256::ecdsa::SigningKey::from_slice(&secret).map(TraditionalPrivate::P256)
                 }
-                _ => p384::ecdsa::SigningKey::from_slice(&scalar).map(TraditionalPrivate::P384),
+                CompositeMlDsaConstruction::MlDsa65P384
+                | CompositeMlDsaConstruction::MlDsa87P384 => {
+                    p384::ecdsa::SigningKey::from_slice(&secret).map(TraditionalPrivate::P384)
+                }
+                CompositeMlDsaConstruction::MlDsa44Ed25519 => {
+                    let seed = secret
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CompositeMlDsaError::InvalidPrivateKey)?;
+                    break TraditionalPrivate::Ed25519(ed25519_dalek::SigningKey::from_bytes(seed));
+                }
             };
             if let Ok(key) = key {
                 break key;
@@ -185,28 +217,37 @@ impl CompositeMlDsaPrivateKey {
         self.construction
     }
 
-    /// RFC 10073 section 4.2: ML-DSA seed || DER ECPrivateKey, with named
-    /// curve parameters present and the optional publicKey field absent.
+    /// RFC 10073 section 4.2 concatenates the ML-DSA seed and the traditional
+    /// private key. Ed25519 uses its raw seed; ECDSA uses DER ECPrivateKey.
     pub fn from_serialized(
         construction: CompositeMlDsaConstruction,
         bytes: &[u8],
     ) -> Result<Self, CompositeMlDsaError> {
         let invalid = || CompositeMlDsaError::InvalidPrivateKey;
-        let (seed, ec) = bytes.split_at_checked(32).ok_or_else(invalid)?;
-        let ec = sec1::EcPrivateKey::from_der(ec).map_err(|_| invalid())?;
-        if ec.parameters != Some(sec1::EcParameters::NamedCurve(construction.curve_oid()))
-            || ec.public_key.is_some()
-            || ec.private_key.len() != construction.scalar_length()
-        {
-            return Err(invalid());
-        }
-        let traditional = match construction {
-            CompositeMlDsaConstruction::MlDsa44P256 => {
-                p256::ecdsa::SigningKey::from_slice(ec.private_key).map(TraditionalPrivate::P256)
+        let (seed, traditional_key) = bytes.split_at_checked(32).ok_or_else(invalid)?;
+        let traditional = match construction.ecdsa_curve_oid() {
+            None => {
+                let seed = traditional_key.try_into().map_err(|_| invalid())?;
+                TraditionalPrivate::Ed25519(ed25519_dalek::SigningKey::from_bytes(seed))
             }
-            _ => p384::ecdsa::SigningKey::from_slice(ec.private_key).map(TraditionalPrivate::P384),
-        }
-        .map_err(|_| invalid())?;
+            Some(curve) => {
+                let ec = sec1::EcPrivateKey::from_der(traditional_key).map_err(|_| invalid())?;
+                if ec.parameters != Some(sec1::EcParameters::NamedCurve(curve))
+                    || ec.public_key.is_some()
+                    || ec.private_key.len() != construction.scalar_length()
+                {
+                    return Err(invalid());
+                }
+                if construction == CompositeMlDsaConstruction::MlDsa44P256 {
+                    p256::ecdsa::SigningKey::from_slice(ec.private_key)
+                        .map(TraditionalPrivate::P256)
+                } else {
+                    p384::ecdsa::SigningKey::from_slice(ec.private_key)
+                        .map(TraditionalPrivate::P384)
+                }
+                .map_err(|_| invalid())?
+            }
+        };
         let ml_dsa = MlDsaPrivateKey::from_seed_slice(construction.ml_dsa(), seed)?;
         Ok(Self {
             construction,
@@ -218,27 +259,33 @@ impl CompositeMlDsaPrivateKey {
     }
 
     pub fn serialized(&self) -> Result<Zeroizing<Vec<u8>>, CompositeMlDsaError> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(self.construction.private_key_length()));
+        let seed = self
+            .components
+            .ml_dsa
+            .seed()
+            .ok_or(CompositeMlDsaError::InvalidPrivateKey)?;
+        bytes.extend_from_slice(seed.as_slice());
         let scalar = Zeroizing::new(match &self.components.traditional {
             TraditionalPrivate::P256(key) => key.to_bytes().to_vec(),
             TraditionalPrivate::P384(key) => key.to_bytes().to_vec(),
+            TraditionalPrivate::Ed25519(key) => {
+                bytes.extend_from_slice(key.as_bytes());
+                return Ok(bytes);
+            }
         });
+        let curve = self
+            .construction
+            .ecdsa_curve_oid()
+            .ok_or(CompositeMlDsaError::EncodingFailed)?;
         let ec = Zeroizing::new(
             sec1::EcPrivateKey {
                 private_key: &scalar,
-                parameters: Some(sec1::EcParameters::NamedCurve(
-                    self.construction.curve_oid(),
-                )),
+                parameters: Some(sec1::EcParameters::NamedCurve(curve)),
                 public_key: None,
             }
             .to_der()
             .map_err(|_| CompositeMlDsaError::EncodingFailed)?,
-        );
-        let mut bytes = Zeroizing::new(
-            self.components
-                .ml_dsa
-                .seed()
-                .ok_or(CompositeMlDsaError::InvalidPrivateKey)?
-                .to_vec(),
         );
         bytes.extend_from_slice(&ec);
         Ok(bytes)
@@ -252,6 +299,9 @@ impl CompositeMlDsaPrivateKey {
             }
             TraditionalPrivate::P384(key) => {
                 public.extend_from_slice(key.verifying_key().to_sec1_point(false).as_bytes())
+            }
+            TraditionalPrivate::Ed25519(key) => {
+                public.extend_from_slice(key.verifying_key().as_bytes())
             }
         }
         public
@@ -295,6 +345,12 @@ impl CompositeMlDsaPrivateKey {
                     .try_sign(&message)
                     .map_err(|_| CompositeMlDsaError::SigningFailed)?;
                 signature.extend_from_slice(traditional.to_der().as_bytes());
+            }
+            TraditionalPrivate::Ed25519(key) => {
+                let traditional: ed25519_dalek::Signature = key
+                    .try_sign(&message)
+                    .map_err(|_| CompositeMlDsaError::SigningFailed)?;
+                signature.extend_from_slice(&traditional.to_bytes());
             }
         }
         Ok(signature)
@@ -342,14 +398,18 @@ pub fn validate_public_key(
     }
     let (pq, traditional) = public.split_at(construction.ml_dsa().public_key_length());
     validate_ml_dsa_public_key(construction.ml_dsa(), pq)?;
+    if construction == CompositeMlDsaConstruction::MlDsa44Ed25519 {
+        return checked_ed25519_verifying_key(traditional)
+            .map(|_| ())
+            .map_err(|_| CompositeMlDsaError::InvalidPublicKey);
+    }
     if traditional.first() != Some(&4) {
         return Err(CompositeMlDsaError::InvalidPublicKey);
     }
-    match construction {
-        CompositeMlDsaConstruction::MlDsa44P256 => {
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(traditional).map(|_| ())
-        }
-        _ => p384::ecdsa::VerifyingKey::from_sec1_bytes(traditional).map(|_| ()),
+    if construction == CompositeMlDsaConstruction::MlDsa44P256 {
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(traditional).map(|_| ())
+    } else {
+        p384::ecdsa::VerifyingKey::from_sec1_bytes(traditional).map(|_| ())
     }
     .map_err(|_| CompositeMlDsaError::InvalidPublicKey)
 }
@@ -416,12 +476,20 @@ pub fn verify_prehashed(
             key.verify(&message, &signature)
                 .map_err(|_| CompositeMlDsaError::InvalidSignature)
         }
-        _ => {
+        CompositeMlDsaConstruction::MlDsa65P384 | CompositeMlDsaConstruction::MlDsa87P384 => {
             let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(traditional)
                 .map_err(|_| CompositeMlDsaError::InvalidPublicKey)?;
             let signature = p384::ecdsa::Signature::from_der(traditional_sig)
                 .map_err(|_| CompositeMlDsaError::InvalidSignature)?;
             key.verify(&message, &signature)
+                .map_err(|_| CompositeMlDsaError::InvalidSignature)
+        }
+        CompositeMlDsaConstruction::MlDsa44Ed25519 => {
+            let key = checked_ed25519_verifying_key(traditional)
+                .map_err(|_| CompositeMlDsaError::InvalidPublicKey)?;
+            let signature = ed25519_dalek::Signature::try_from(traditional_sig)
+                .map_err(|_| CompositeMlDsaError::InvalidSignature)?;
+            key.verify_strict(&message, &signature)
                 .map_err(|_| CompositeMlDsaError::InvalidSignature)
         }
     }
@@ -463,6 +531,7 @@ mod tests {
             "id-MLDSA44-ECDSA-P256-SHA256" => CompositeMlDsaConstruction::MlDsa44P256,
             "id-MLDSA65-ECDSA-P384-SHA512" => CompositeMlDsaConstruction::MlDsa65P384,
             "id-MLDSA87-ECDSA-P384-SHA512" => CompositeMlDsaConstruction::MlDsa87P384,
+            "id-MLDSA44-Ed25519-SHA512" => CompositeMlDsaConstruction::MlDsa44Ed25519,
             _ => panic!("unexpected RFC vector"),
         }
     }
@@ -472,7 +541,10 @@ mod tests {
         let vectors = vectors();
         let message = decode(&vectors["m"]);
         let context = decode(&vectors["ctx"]);
-        assert_eq!(vectors["tests"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            vectors["tests"].as_array().unwrap().len(),
+            CompositeMlDsaConstruction::ALL.len()
+        );
         for test in vectors["tests"].as_array().unwrap() {
             let construction = construction(test);
             let public = decode(&test["pk"]);
@@ -646,7 +718,7 @@ mod tests {
                 CompositeMlDsaError::InvalidPrehash
             );
             let mut malformed = public.clone();
-            malformed[construction.ml_dsa().public_key_length()] = 0;
+            malformed[construction.ml_dsa().public_key_length()..].fill(0);
             assert!(validate_public_key(construction, &malformed).is_err());
             let mut encoded = private.serialized().unwrap();
             encoded.push(0);

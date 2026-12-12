@@ -67,14 +67,13 @@ certification or CAVP validation.
 
 ## Composite ML-DSA fixture
 
-`tests/vectors/rfc10073.json` selects the three implemented ECDSA profiles from
+`tests/vectors/rfc10073.json` selects the four implemented composite profiles from
 [RFC 10073 Appendix E](https://www.rfc-editor.org/rfc/rfc10073.html#appendix-E).
-The source is the RFC-referenced `src/testvectors.json` at
+The ECDSA vectors come from the RFC-referenced `src/testvectors.json` at
 [lamps-wg/draft-composite-sigs commit f0627ab](https://github.com/lamps-wg/draft-composite-sigs/blob/f0627ab/src/testvectors.json).
+The Ed25519 vector comes from the published appendix.
 The base64 message, context, keys, signatures and certificates are preserved
 without alteration. Only the unsupported profiles are omitted. The source
 vectors are RFC code components under the Revised BSD terms in RFC 10073.
-The signature tests verify the published ECDSA signatures; regenerated signatures
-are checked by verification because the reference ECDSA randomizers are not
-provided. These are independent interoperability checks, not byte-exact
-signature-generation answers.
+The tests verify the published signatures, including both components, and
+verify regenerated signatures against the published public keys.

@@ -251,7 +251,7 @@ macro_rules! verify_generic_ecdsa_prehash {
 // RFC 8032 §5.1.3 encoding checks plus Dalek's weak-key rejection.
 // Private Ed25519 seeds remain arbitrary 32-byte strings; these checks apply
 // to public points, including keys reconstructed from certificates/state.
-fn checked_ed25519_verifying_key(
+pub(crate) fn checked_ed25519_verifying_key(
     encoded: &[u8],
 ) -> Result<ed25519_dalek::VerifyingKey, SoftwareSigningError> {
     let invalid = || SoftwareSigningError::InvalidPublicKey;
