@@ -22,6 +22,25 @@ pub enum MlKemParameterSet {
 }
 
 impl MlKemParameterSet {
+    pub fn from_oid(oid: ::ml_dsa::pkcs8::ObjectIdentifier) -> Option<Self> {
+        [Self::MlKem512, Self::MlKem768, Self::MlKem1024]
+            .into_iter()
+            .find(|set| set.oid() == oid)
+    }
+
+    pub const fn oid(self) -> ::ml_dsa::pkcs8::ObjectIdentifier {
+        self.algorithm().oid
+    }
+
+    const fn algorithm(self) -> ::ml_dsa::pkcs8::AlgorithmIdentifierRef<'static> {
+        use ::ml_kem::pkcs8::AssociatedAlgorithmIdentifier;
+        match self {
+            Self::MlKem512 => ::ml_kem::MlKem512::ALGORITHM_IDENTIFIER,
+            Self::MlKem768 => ::ml_kem::MlKem768::ALGORITHM_IDENTIFIER,
+            Self::MlKem1024 => ::ml_kem::MlKem1024::ALGORITHM_IDENTIFIER,
+        }
+    }
+
     pub const fn public_key_length(self) -> usize {
         match self {
             Self::MlKem512 => 800,
@@ -195,17 +214,6 @@ impl MlKemPrivateKey {
         Ok(key)
     }
 
-    fn algorithm_for(
-        parameter_set: MlKemParameterSet,
-    ) -> ::ml_dsa::pkcs8::AlgorithmIdentifierRef<'static> {
-        use ::ml_kem::pkcs8::AssociatedAlgorithmIdentifier;
-        match parameter_set {
-            MlKemParameterSet::MlKem512 => ::ml_kem::MlKem512::ALGORITHM_IDENTIFIER,
-            MlKemParameterSet::MlKem768 => ::ml_kem::MlKem768::ALGORITHM_IDENTIFIER,
-            MlKemParameterSet::MlKem1024 => ::ml_kem::MlKem1024::ALGORITHM_IDENTIFIER,
-        }
-    }
-
     pub fn from_seed_and_expanded(
         parameter_set: MlKemParameterSet,
         seed: &[u8],
@@ -223,7 +231,7 @@ impl MlKemPrivateKey {
         encoded: &[u8],
     ) -> Result<Self, MlKemError> {
         use crate::pqc_key_encoding::{self, PrivateEncoding};
-        let decoded = pqc_key_encoding::decode(encoded, Self::algorithm_for(parameter_set))
+        let decoded = pqc_key_encoding::decode(encoded, parameter_set.algorithm())
             .map_err(|_| MlKemError::InvalidPrivateKey)?;
         let key = match decoded.encoding {
             PrivateEncoding::Seed(seed) => Self::from_seed_slice(parameter_set, seed)?,
@@ -245,7 +253,7 @@ impl MlKemPrivateKey {
 
     pub fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, MlKemError> {
         use crate::pqc_key_encoding::{self, PrivateEncoding};
-        let algorithm = Self::algorithm_for(self.parameter_set());
+        let algorithm = self.parameter_set().algorithm();
         match self.seed() {
             Some(seed) => pqc_key_encoding::encode(algorithm, PrivateEncoding::Seed(&seed), None),
             None => pqc_key_encoding::encode(
@@ -379,6 +387,25 @@ pub enum MlDsaParameterSet {
 }
 
 impl MlDsaParameterSet {
+    pub fn from_oid(oid: ::ml_dsa::pkcs8::ObjectIdentifier) -> Option<Self> {
+        [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87]
+            .into_iter()
+            .find(|set| set.oid() == oid)
+    }
+
+    pub const fn oid(self) -> ::ml_dsa::pkcs8::ObjectIdentifier {
+        self.algorithm().oid
+    }
+
+    const fn algorithm(self) -> ::ml_dsa::pkcs8::AlgorithmIdentifierRef<'static> {
+        use ::ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier;
+        match self {
+            Self::MlDsa44 => MlDsa44::ALGORITHM_IDENTIFIER,
+            Self::MlDsa65 => MlDsa65::ALGORITHM_IDENTIFIER,
+            Self::MlDsa87 => MlDsa87::ALGORITHM_IDENTIFIER,
+        }
+    }
+
     pub const fn expanded_private_key_length(self) -> usize {
         match self {
             Self::MlDsa44 => 2_560,
@@ -416,16 +443,18 @@ pub enum MlDsaError {
     SigningFailed,
 }
 
-/// How an ML-DSA signature obtains its per-signature randomizer.
+/// How an ML-DSA or SLH-DSA signature obtains its randomizer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MlDsaRandomization {
-    /// Use the deterministic FIPS 204 variant.
+pub enum SignatureRandomization {
+    /// Use the deterministic variant of the signature algorithm.
     Deterministic,
     /// Require fresh operating-system randomness and fail if it is unavailable.
     Randomized,
     /// Prefer fresh randomness but fall back to the permitted deterministic variant.
     HedgePreferred,
 }
+
+pub use SignatureRandomization as MlDsaRandomization;
 
 enum MlDsaKeyMaterial<P: MlDsaParams> {
     Seeded(Box<SigningKey<P>>),
@@ -554,18 +583,7 @@ impl MlDsaPrivateKey {
     }
 
     fn algorithm(&self) -> ::ml_dsa::pkcs8::AlgorithmIdentifierRef<'static> {
-        Self::algorithm_for(self.parameter_set())
-    }
-
-    fn algorithm_for(
-        parameter_set: MlDsaParameterSet,
-    ) -> ::ml_dsa::pkcs8::AlgorithmIdentifierRef<'static> {
-        use ::ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier;
-        match parameter_set {
-            MlDsaParameterSet::MlDsa44 => MlDsa44::ALGORITHM_IDENTIFIER,
-            MlDsaParameterSet::MlDsa65 => MlDsa65::ALGORITHM_IDENTIFIER,
-            MlDsaParameterSet::MlDsa87 => MlDsa87::ALGORITHM_IDENTIFIER,
-        }
+        self.parameter_set().algorithm()
     }
 
     pub fn from_pkcs8_der(
@@ -573,7 +591,7 @@ impl MlDsaPrivateKey {
         encoded: &[u8],
     ) -> Result<Self, MlDsaError> {
         use crate::pqc_key_encoding::{self, PrivateEncoding};
-        let decoded = pqc_key_encoding::decode(encoded, Self::algorithm_for(parameter_set))
+        let decoded = pqc_key_encoding::decode(encoded, parameter_set.algorithm())
             .map_err(|_| MlDsaError::InvalidPrivateKey)?;
         let key = match decoded.encoding {
             PrivateEncoding::Seed(seed) => Self::from_seed_slice(parameter_set, seed)?,
@@ -722,6 +740,16 @@ impl MlDsaPrivateKey {
         context: &[u8],
         randomization: MlDsaRandomization,
     ) -> Result<Vec<u8>, MlDsaError> {
+        self.sign_with_rng(message, context, randomization, &mut getrandom::SysRng)
+    }
+
+    fn sign_with_rng(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        randomization: MlDsaRandomization,
+        rng: &mut impl getrandom::rand_core::TryCryptoRng,
+    ) -> Result<Vec<u8>, MlDsaError> {
         if context.len() > 255 {
             return Err(MlDsaError::InvalidContext);
         }
@@ -733,10 +761,10 @@ impl MlDsaPrivateKey {
                         .sign_deterministic(message, context)
                         .map_err(|_| MlDsaError::SigningFailed)?,
                     MlDsaRandomization::Randomized => expanded
-                        .sign_randomized(message, context, &mut getrandom::SysRng)
+                        .sign_randomized(message, context, rng)
                         .map_err(|_| MlDsaError::RandomnessUnavailable)?,
                     MlDsaRandomization::HedgePreferred => expanded
-                        .sign_randomized(message, context, &mut getrandom::SysRng)
+                        .sign_randomized(message, context, rng)
                         .or_else(|_| expanded.sign_deterministic(message, context))
                         .map_err(|_| MlDsaError::SigningFailed)?,
                 };
@@ -801,11 +829,14 @@ impl MlDsaPrivateKey {
     }
 }
 
-/// FIPS 204 prehash identifiers: the final arc of the NIST hash OID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MlDsaPrehash(u8);
+pub use SignaturePrehash as MlDsaPrehash;
+pub use SignaturePrehashContext as MlDsaPrehashContext;
 
-impl MlDsaPrehash {
+/// FIPS 204 and FIPS 205 prehash identifiers: the final arc of the NIST hash OID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignaturePrehash(u8);
+
+impl SignaturePrehash {
     pub fn from_id(id: u8) -> Option<Self> {
         matches!(id, 1..=4 | 7..=12).then_some(Self(id))
     }
@@ -821,11 +852,11 @@ impl MlDsaPrehash {
         }
     }
     /// Incremental prehash state for caller-side message hashing.
-    pub fn context(self) -> MlDsaPrehashContext {
+    pub fn context(self) -> SignaturePrehashContext {
         use crate::digest::{HashAlgorithm, HashContext};
         let state = match self.0 {
-            11 => MlDsaPrehashState::Shake128(sha3::Shake128::default()),
-            12 => MlDsaPrehashState::Shake256(sha3::Shake256::default()),
+            11 => SignaturePrehashState::Shake128(sha3::Shake128::default()),
+            12 => SignaturePrehashState::Shake256(sha3::Shake256::default()),
             id => {
                 let algorithm = match id {
                     1 => HashAlgorithm::Sha256,
@@ -837,20 +868,20 @@ impl MlDsaPrehash {
                     9 => HashAlgorithm::Sha3_384,
                     _ => HashAlgorithm::Sha3_512,
                 };
-                MlDsaPrehashState::Hash(HashContext::new(algorithm))
+                SignaturePrehashState::Hash(HashContext::new(algorithm))
             }
         };
-        MlDsaPrehashContext { hash: self, state }
+        SignaturePrehashContext { hash: self, state }
     }
 
-    /// Compute the FIPS 204 prehash outside the signing device.
+    /// Compute the prehash outside the signing device.
     pub fn digest(self, message: &[u8]) -> Vec<u8> {
         let mut context = self.context();
         context.update(message);
         context.finalize()
     }
 
-    /// HashML-DSA's domain-separated input to ML-DSA.Sign_internal.
+    /// Domain-separated input for HashML-DSA and HashSLH-DSA.
     pub fn encode(self, digest: &[u8], context: &[u8]) -> Result<Vec<u8>, MlDsaError> {
         if context.len() > 255 {
             return Err(MlDsaError::InvalidContext);
@@ -868,36 +899,36 @@ impl MlDsaPrehash {
     }
 }
 
-/// Fixed-size, cloneable state for HashML-DSA prehashing.
+/// Fixed-size, cloneable state for prehashing a PQC signature message.
 #[derive(Clone)]
-pub struct MlDsaPrehashContext {
-    hash: MlDsaPrehash,
-    state: MlDsaPrehashState,
+pub struct SignaturePrehashContext {
+    hash: SignaturePrehash,
+    state: SignaturePrehashState,
 }
 
 #[derive(Clone)]
-enum MlDsaPrehashState {
+enum SignaturePrehashState {
     Hash(crate::digest::HashContext),
     Shake128(sha3::Shake128),
     Shake256(sha3::Shake256),
 }
 
-impl fmt::Debug for MlDsaPrehashContext {
+impl fmt::Debug for SignaturePrehashContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("MlDsaPrehashContext")
+            .debug_struct("SignaturePrehashContext")
             .field("hash", &self.hash)
             .finish_non_exhaustive()
     }
 }
 
-impl MlDsaPrehashContext {
+impl SignaturePrehashContext {
     pub fn update(&mut self, message: &[u8]) {
         use sha3::digest::Update;
         match &mut self.state {
-            MlDsaPrehashState::Hash(hash) => hash.update(message),
-            MlDsaPrehashState::Shake128(hash) => hash.update(message),
-            MlDsaPrehashState::Shake256(hash) => hash.update(message),
+            SignaturePrehashState::Hash(hash) => hash.update(message),
+            SignaturePrehashState::Shake128(hash) => hash.update(message),
+            SignaturePrehashState::Shake256(hash) => hash.update(message),
         }
     }
 
@@ -905,9 +936,9 @@ impl MlDsaPrehashContext {
         use sha3::digest::{ExtendableOutput, XofReader};
         let mut output = vec![0; self.hash.digest_length()];
         match self.state {
-            MlDsaPrehashState::Hash(hash) => return hash.finalize(),
-            MlDsaPrehashState::Shake128(hash) => hash.finalize_xof().read(&mut output),
-            MlDsaPrehashState::Shake256(hash) => hash.finalize_xof().read(&mut output),
+            SignaturePrehashState::Hash(hash) => return hash.finalize(),
+            SignaturePrehashState::Shake128(hash) => hash.finalize_xof().read(&mut output),
+            SignaturePrehashState::Shake256(hash) => hash.finalize_xof().read(&mut output),
         }
         output
     }
@@ -999,19 +1030,13 @@ pub fn ml_dsa_public_key_info(
     use ::ml_dsa::pkcs8::{
         SubjectPublicKeyInfoRef,
         der::{Encode, asn1::BitStringRef},
-        spki::AssociatedAlgorithmIdentifier,
     };
 
     validate_ml_dsa_public_key(parameter_set, public_key)?;
-    let algorithm = match parameter_set {
-        MlDsaParameterSet::MlDsa44 => MlDsa44::ALGORITHM_IDENTIFIER,
-        MlDsaParameterSet::MlDsa65 => MlDsa65::ALGORITHM_IDENTIFIER,
-        MlDsaParameterSet::MlDsa87 => MlDsa87::ALGORITHM_IDENTIFIER,
-    };
     let subject_public_key =
         BitStringRef::new(0, public_key).map_err(|_| MlDsaError::InvalidPublicKey)?;
     SubjectPublicKeyInfoRef {
-        algorithm,
+        algorithm: parameter_set.algorithm(),
         subject_public_key,
     }
     .to_der()
@@ -1347,6 +1372,53 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn ml_dsa_signing_applies_hedging_policy_when_rng_fails() {
+        use getrandom::rand_core::{TryCryptoRng, TryRng};
+
+        struct UnavailableRng;
+
+        impl TryRng for UnavailableRng {
+            type Error = std::io::Error;
+
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Err(std::io::Error::other("randomness unavailable"))
+            }
+
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Err(std::io::Error::other("randomness unavailable"))
+            }
+
+            fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("randomness unavailable"))
+            }
+        }
+
+        impl TryCryptoRng for UnavailableRng {}
+
+        let key = MlDsaPrivateKey::from_seed(MlDsaParameterSet::MlDsa44, [7; 32]);
+        let message = b"message";
+        let context = b"context";
+        assert_eq!(
+            key.sign_with_rng(
+                message,
+                context,
+                MlDsaRandomization::Randomized,
+                &mut UnavailableRng
+            ),
+            Err(MlDsaError::RandomnessUnavailable),
+        );
+        let signature = key
+            .sign_with_rng(
+                message,
+                context,
+                MlDsaRandomization::HedgePreferred,
+                &mut UnavailableRng,
+            )
+            .unwrap();
+        assert_eq!(signature, key.sign_deterministic(message, context).unwrap());
     }
 
     #[test]
@@ -1763,7 +1835,7 @@ mod tests {
             let seed = [11; 32];
             let key = MlDsaPrivateKey::from_seed(params, seed);
             let expanded = key.expanded_private_key();
-            let algorithm = MlDsaPrivateKey::algorithm_for(params);
+            let algorithm = params.algorithm();
             for encoding in [
                 PrivateEncoding::Seed(&seed),
                 PrivateEncoding::Expanded(&expanded),
@@ -1810,7 +1882,7 @@ mod tests {
             let seed = [11; 64];
             let key = MlKemPrivateKey::from_seed(params, seed);
             let expanded = key.expanded_private_key();
-            let algorithm = MlKemPrivateKey::algorithm_for(params);
+            let algorithm = params.algorithm();
             for encoding in [
                 PrivateEncoding::Seed(&seed),
                 PrivateEncoding::Expanded(&expanded),

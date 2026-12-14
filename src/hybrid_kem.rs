@@ -7,6 +7,13 @@
 use crate::post_quantum::{
     MlKemError, MlKemParameterSet, MlKemPrivateKey, ml_kem_encapsulate_deterministic,
 };
+use ml_dsa::pkcs8::{
+    AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef, SubjectPublicKeyInfoRef,
+    der::{
+        Decode, Encode, SecretDocument,
+        asn1::{BitStringRef, OctetStringRef},
+    },
+};
 use p256::elliptic_curve::sec1::ToSec1Point;
 use sha3::{
     Digest, Sha3_256, Shake256,
@@ -27,6 +34,12 @@ pub enum HybridKemConstruction {
 }
 
 impl HybridKemConstruction {
+    pub const ALL: [Self; 3] = [
+        Self::MlKem768P256,
+        Self::MlKem768X25519,
+        Self::MlKem1024P384,
+    ];
+
     pub const fn public_key_length(self) -> usize {
         match self {
             Self::MlKem768P256 => 1_249,
@@ -151,6 +164,37 @@ impl HybridKemPrivateKey {
         Zeroizing::new(**self.seed)
     }
 
+    /// Encode the seed using the caller's profile OID and absent parameters.
+    pub fn to_pkcs8_der(
+        &self,
+        oid: ObjectIdentifier,
+    ) -> Result<Zeroizing<Vec<u8>>, HybridKemError> {
+        let info = PrivateKeyInfoRef::new(
+            AlgorithmIdentifierRef {
+                oid,
+                parameters: None,
+            },
+            OctetStringRef::new(&self.seed[..]).map_err(|_| HybridKemError::InvalidPrivateKey)?,
+        );
+        let document =
+            SecretDocument::encode_msg(&info).map_err(|_| HybridKemError::InvalidPrivateKey)?;
+        Ok(Zeroizing::new(document.as_bytes().to_vec()))
+    }
+
+    /// Decode a seed using the OID assigned to the construction by the caller's profile.
+    pub fn from_pkcs8_der(
+        construction: HybridKemConstruction,
+        oid: ObjectIdentifier,
+        encoded: &[u8],
+    ) -> Result<Self, HybridKemError> {
+        let info =
+            PrivateKeyInfoRef::from_der(encoded).map_err(|_| HybridKemError::InvalidPrivateKey)?;
+        if info.algorithm.oid != oid || info.algorithm.parameters.is_some() {
+            return Err(HybridKemError::InvalidPrivateKey);
+        }
+        Self::from_seed_slice(construction, info.private_key.as_bytes())
+    }
+
     pub fn public_key(&self) -> Result<Vec<u8>, HybridKemError> {
         let components = expand_private(self.construction, &self.seed)?;
         let mut public = components.ml_kem.public_key();
@@ -176,6 +220,27 @@ impl HybridKemPrivateKey {
             &components.traditional_public,
         ))
     }
+}
+
+/// Encode the combined public key as SPKI using the profile's assigned OID.
+pub fn hybrid_kem_public_key_info(
+    construction: HybridKemConstruction,
+    oid: ObjectIdentifier,
+    public_key: &[u8],
+) -> Result<Vec<u8>, HybridKemError> {
+    if public_key.len() != construction.public_key_length() {
+        return Err(HybridKemError::InvalidPublicKey);
+    }
+    SubjectPublicKeyInfoRef {
+        algorithm: AlgorithmIdentifierRef {
+            oid,
+            parameters: None,
+        },
+        subject_public_key: BitStringRef::from_bytes(public_key)
+            .map_err(|_| HybridKemError::InvalidPublicKey)?,
+    }
+    .to_der()
+    .map_err(|_| HybridKemError::InvalidPublicKey)
 }
 
 pub fn hybrid_kem_encapsulate(
@@ -361,6 +426,37 @@ fn combine(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hybrid_key_encodings_preserve_profile_identifiers_and_payloads() {
+        let construction = HybridKemConstruction::MlKem768X25519;
+        let key = HybridKemPrivateKey::from_seed(construction, [42; 32]);
+        let provider_oid = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.10.2");
+        let device_oid = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.12.2");
+        let encoded = key.to_pkcs8_der(provider_oid).unwrap();
+        let private_info = PrivateKeyInfoRef::from_der(&encoded).unwrap();
+        assert_eq!(private_info.algorithm.oid, provider_oid);
+        assert_eq!(private_info.algorithm.parameters, None);
+        assert_eq!(private_info.private_key.as_bytes(), &[42; 32]);
+        assert_eq!(
+            *HybridKemPrivateKey::from_pkcs8_der(construction, provider_oid, &encoded)
+                .unwrap()
+                .seed(),
+            [42; 32],
+        );
+        assert!(HybridKemPrivateKey::from_pkcs8_der(construction, device_oid, &encoded).is_err());
+
+        let public = key.public_key().unwrap();
+        let encoded = hybrid_kem_public_key_info(construction, device_oid, &public).unwrap();
+        let public_info = SubjectPublicKeyInfoRef::from_der(&encoded).unwrap();
+        assert_eq!(public_info.algorithm.oid, device_oid);
+        assert_eq!(public_info.algorithm.parameters, None);
+        assert_eq!(
+            public_info.subject_public_key.as_bytes(),
+            Some(public.as_slice())
+        );
+        assert!(hybrid_kem_public_key_info(construction, device_oid, &public[..10]).is_err());
+    }
+
     use super::*;
     use sha2::Sha256;
 
