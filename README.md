@@ -109,6 +109,16 @@ hash OID. Pure ML-DSA uses the existing message operations. Context length is
 0–255 bytes inclusive for both modes. `MlDsaPrehash::context` exposes clonable
 incremental SHA-2/SHA-3/SHAKE hashing; `digest` supplies the one-shot equivalent.
 
+### SLH-DSA
+
+The `slh-dsa` feature exposes all twelve FIPS 205 SHA-2 and SHAKE parameter
+sets through `post_quantum`. It provides key generation, validated raw key
+import, pure and prehash signing and verification, and RFC 9909 PKCS #8 and
+SubjectPublicKeyInfo encoding. Private key material is zeroized when its last
+owner is dropped. A NIST ACVP known-answer test covers deterministic
+HashSLH-DSA with a caller-computed SHAKE128 digest. ML-DSA and SLH-DSA
+share the `SignaturePrehash` and `SignatureRandomization` types.
+
 ### Concrete hybrid KEM specification profile
 
 The `hybrid_kem` module implements exactly

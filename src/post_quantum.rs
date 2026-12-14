@@ -1,10 +1,18 @@
 //! Role-neutral post-quantum key operations shared by virtual applets.
 //!
 //! Protocol-specific identifiers, encodings, policy, and error mapping belong
-//! in their callers. This module deliberately operates on raw FIPS 204 keys,
-//! messages, contexts, and signatures so it can also be reused by `pkcs11rs`.
+//! in their callers. This module operates on raw keys, messages, contexts,
+//! and signatures and provides the standard key encodings.
 
 mod ml_dsa_validation;
+#[cfg(feature = "slh-dsa")]
+mod slh_dsa;
+
+#[cfg(feature = "slh-dsa")]
+pub use slh_dsa::{
+    SlhDsaError, SlhDsaParameterSet, SlhDsaPrehash, SlhDsaPrivateKey, SlhDsaRandomization,
+    slh_dsa_public_key_info, verify_slh_dsa, verify_slh_dsa_prehash,
+};
 
 use ::ml_dsa::{
     EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, MlDsa44, MlDsa65, MlDsa87,

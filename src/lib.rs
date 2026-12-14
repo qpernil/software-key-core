@@ -48,6 +48,8 @@ mod zeroization_tests {
         assert_zeroize_on_drop::<SoftwareMontgomeryKey>();
         assert_zeroize_on_drop::<MlDsaPrivateKey>();
         assert_zeroize_on_drop::<MlKemPrivateKey>();
+        #[cfg(feature = "slh-dsa")]
+        assert_zeroize_on_drop::<crate::post_quantum::SlhDsaPrivateKey>();
         assert_zeroize_on_drop::<HybridKemPrivateKey>();
         assert_zeroize_on_drop::<crate::composite_ml_dsa::CompositeMlDsaPrivateKey>();
         assert_zeroize_on_drop::<SoftwarePrivateKey>();
