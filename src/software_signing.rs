@@ -2166,6 +2166,29 @@ mod tests {
     }
 
     #[test]
+    fn private_key_import_checks_each_encoded_length() {
+        use crate::post_quantum::{MlKemParameterSet, MlKemPrivateKey};
+        let key = SoftwareSigningKey::generate(SignatureScheme::EcdsaP256Sha256).unwrap();
+        let encoded = key.to_pkcs8_der().unwrap();
+        for end in 0..encoded.len() {
+            assert!(
+                SoftwareSigningKey::from_pkcs8_der_for_kind(
+                    KeyKind::Ec(EcCurve::P256),
+                    &encoded[..end]
+                )
+                .is_err()
+            );
+        }
+        let seed = [0x42; 128];
+        for end in 0..=seed.len() {
+            assert_eq!(
+                MlKemPrivateKey::from_serialized(MlKemParameterSet::MlKem768, &seed[..end]).is_ok(),
+                end == 64
+            );
+        }
+    }
+
+    #[test]
     fn ecdsa_keys_sign_and_verify_caller_supplied_digests() {
         for (algorithm, prehash) in [
             (SignatureScheme::EcdsaP224Sha224, vec![0x22; 28]),

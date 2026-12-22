@@ -262,6 +262,11 @@ mod tests {
             let key = SoftwareSigningKey::generate_for_kind(kind).unwrap();
             let info = subject_public_key_info(&key.public_key()).unwrap();
             assert_eq!(info.algorithm.oid.to_string(), public_oid);
+            let encoded = info.to_der().unwrap();
+            assert_eq!(SubjectPublicKeyInfoOwned::from_der(&encoded).unwrap(), info);
+            for end in 0..encoded.len() {
+                assert!(SubjectPublicKeyInfoOwned::from_der(&encoded[..end]).is_err());
+            }
             let signer = CertificateSigner::from_key(&key).unwrap();
             assert_eq!(
                 signer
