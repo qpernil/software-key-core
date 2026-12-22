@@ -239,6 +239,9 @@ should use `gcm_with_policy` with `GcmTagPolicy::AllowShort` for 32 or 64 bits.
 
 ## Development
 
+Use `cargo build --profile dev-fast --locked` for repeated local optimized
+builds and `--release` for distribution. Test builds optimize dependencies.
+
 Rust 1.95 or newer is required. CI checks that minimum as well as stable Rust.
 
 Dependency updates prefer stable releases and must not add prerelease dependencies.
