@@ -643,16 +643,19 @@ fn increment_gcm_counter(counter: &mut [u8; AES_BLOCK_SIZE]) {
     counter[12..].copy_from_slice(&value.to_be_bytes());
 }
 
-fn gcm_tag(full_tag: [u8; AES_BLOCK_SIZE], tag_bits: usize) -> Vec<u8> {
-    let tag_length = tag_bits.div_ceil(8);
-    let mut tag = full_tag[..tag_length].to_vec();
-    if !tag_bits.is_multiple_of(8) {
-        let mask = 0xff << (8 - tag_bits % 8);
-        if let Some(last) = tag.last_mut() {
-            *last &= mask;
-        }
+/// Short tags require application-specific key lifetime and message limits
+/// (NIST SP 800-38D, Appendix C). The default API only uses general-purpose tags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GcmTagPolicy {
+    General,
+    AllowShort,
+}
+
+impl GcmTagPolicy {
+    pub const fn accepts(self, bits: usize) -> bool {
+        matches!(bits, 96 | 104 | 112 | 120 | 128)
+            || (matches!(self, Self::AllowShort) && matches!(bits, 32 | 64))
     }
-    tag
 }
 
 /// Apply GCM using a caller-supplied 128-bit block encryptor.
@@ -667,12 +670,33 @@ pub fn gcm_with<E>(
     tag_bits: usize,
     input: &[u8],
     encrypting: bool,
+    encrypt_blocks: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, GcmError<E>> {
+    gcm_with_policy(
+        GcmTagPolicy::General,
+        iv,
+        aad,
+        tag_bits,
+        input,
+        encrypting,
+        encrypt_blocks,
+    )
+}
+
+/// Apply GCM with an explicit tag-length policy.
+pub fn gcm_with_policy<E>(
+    policy: GcmTagPolicy,
+    iv: &[u8],
+    aad: &[u8],
+    tag_bits: usize,
+    input: &[u8],
+    encrypting: bool,
     mut encrypt_blocks: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
 ) -> Result<Vec<u8>, GcmError<E>> {
     if iv.is_empty() {
         return Err(GcmError::InvalidIvLength);
     }
-    if tag_bits > AES_BLOCK_SIZE * 8 {
+    if !policy.accepts(tag_bits) {
         return Err(GcmError::InvalidTagLength);
     }
     let tag_length = tag_bits.div_ceil(8);
@@ -739,15 +763,15 @@ pub fn gcm_with<E>(
     {
         *output = mask ^ value;
     }
-    let expected_tag = gcm_tag(full_tag, tag_bits);
+    let expected_tag = &full_tag[..tag_length];
     if let Some(supplied_tag) = supplied_tag {
-        if !bool::from(expected_tag.as_slice().ct_eq(supplied_tag)) {
+        if !bool::from(expected_tag.ct_eq(supplied_tag)) {
             transformed.fill(0);
             return Err(GcmError::AuthenticationFailed);
         }
         Ok(transformed)
     } else {
-        transformed.extend_from_slice(&expected_tag);
+        transformed.extend_from_slice(expected_tag);
         Ok(transformed)
     }
 }
@@ -1298,6 +1322,44 @@ mod tests {
         let ciphertext = encrypt_aes_cbc(&key, &iv, &plaintext).unwrap();
         assert_eq!(ciphertext, expected);
         assert_eq!(decrypt_aes_cbc(&key, &iv, &ciphertext).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn gcm_tag_policy_is_checked_before_block_operations() {
+        for bits in 0..=129 {
+            for encrypting in [false, true] {
+                if !matches!(bits, 96 | 104 | 112 | 120 | 128) {
+                    assert_eq!(
+                        gcm_with(
+                            &[0; 12],
+                            &[],
+                            bits,
+                            &[0; 16],
+                            encrypting,
+                            |_| -> Result<Vec<u8>, ()> {
+                                panic!("invalid tag reached block operation")
+                            }
+                        ),
+                        Err(GcmError::InvalidTagLength)
+                    );
+                }
+            }
+        }
+        for bits in [32, 64, 96, 104, 112, 120, 128] {
+            let crypt = |input: &[u8], encrypting| {
+                gcm_with_policy(
+                    GcmTagPolicy::AllowShort,
+                    &[0; 12],
+                    &[],
+                    bits,
+                    input,
+                    encrypting,
+                    |block| encrypt_aes_ecb(&[0; 16], block),
+                )
+            };
+            let encrypted = crypt(b"message", true).unwrap();
+            assert_eq!(crypt(&encrypted, false).unwrap().as_slice(), b"message");
+        }
     }
 
     #[test]

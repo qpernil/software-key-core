@@ -230,6 +230,10 @@ Raw ECDSA signing rejects prehashes wider than the curve field in bytes.
 Pass the original SHA-512 digest for P-521 without padding. Protocol adapters
 that accept a wider hash on smaller curves apply ECDSA truncation before signing.
 
+`gcm_with` accepts 96, 104, 112, 120 and 128-bit tags. Only protocols with
+the message and key usage limits in [NIST SP 800-38D, Appendix C](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38D.pdf)
+should use `gcm_with_policy` with `GcmTagPolicy::AllowShort` for 32 or 64 bits.
+
 ## Development
 
 Rust 1.95 or newer is required. CI checks that minimum as well as stable Rust.
