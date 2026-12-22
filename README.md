@@ -224,6 +224,12 @@ software-key-core
 └── ../virtual-yubihsm
 ```
 
+## Signing and buffer contracts
+
+Raw ECDSA signing rejects prehashes wider than the curve field in bytes.
+Pass the original SHA-512 digest for P-521 without padding. Protocol adapters
+that accept a wider hash on smaller curves apply ECDSA truncation before signing.
+
 ## Development
 
 Rust 1.95 or newer is required. CI checks that minimum as well as stable Rust.

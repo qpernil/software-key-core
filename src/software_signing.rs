@@ -164,6 +164,17 @@ impl EdwardsCurve {
 }
 
 impl EcCurve {
+    /// Maximum length of a caller-supplied ECDSA prehash, in bytes.
+    pub const fn field_bytes(self) -> usize {
+        match self {
+            Self::P224 => 28,
+            Self::P256 | Self::Secp256k1 | Self::BrainpoolP256 => 32,
+            Self::P384 | Self::BrainpoolP384 => 48,
+            Self::BrainpoolP512 => 64,
+            Self::P521 => 66,
+        }
+    }
+
     /// Return the signature scheme supported for this curve by the shared
     /// software implementation.
     pub const fn signature_scheme(self) -> SignatureScheme {
@@ -1024,6 +1035,9 @@ impl SoftwareEcKey {
     }
 
     pub fn sign_prehash(&self, prehash: &[u8]) -> Result<Vec<u8>, SoftwareSigningError> {
+        if prehash.len() > self.curve().field_bytes() {
+            return Err(SoftwareSigningError::SigningFailed);
+        }
         macro_rules! sign {
             ($key:expr, $signing_key:ty, $signature:ty) => {{
                 let key = <$signing_key>::from($key.clone());
@@ -2189,6 +2203,18 @@ mod tests {
         ] {
             let key = SoftwareSigningKey::generate(algorithm).unwrap();
             let public_key = key.public_key();
+            let oversized = vec![
+                0;
+                if algorithm == SignatureScheme::EcdsaP521Sha512 {
+                    67
+                } else {
+                    prehash.len() + 1
+                }
+            ];
+            assert!(matches!(
+                key.sign_prehash(algorithm, &oversized),
+                Err(SoftwareSigningError::SigningFailed)
+            ));
             let signature = key.sign_prehash(algorithm, &prehash).unwrap();
             let der = signature
                 .to_ecdsa_der(algorithm.ec_curve().unwrap())
