@@ -584,7 +584,7 @@ fn kat_wycheproof_aes_gcm_and_ccm() {
                     check_output(name, test, crypt(&combined, false), &message);
                     if test["result"] == "valid" {
                         assert_eq!(
-                            crypt(&message, true).unwrap(),
+                            crypt(&message, true).unwrap().as_slice(),
                             combined,
                             "{name} tcId {}",
                             test["tcId"]
@@ -1043,7 +1043,9 @@ fn kat_wycheproof_aes_cbc_padding() {
                 let ciphertext = hex(&test["ct"]);
                 let result = decrypt_aes_cbc(&key, &iv, &ciphertext)
                     .map_err(|_| ())
-                    .and_then(|plaintext| remove_pkcs7_padding(plaintext, 16).map_err(|_| ()));
+                    .and_then(|mut plaintext| {
+                        remove_pkcs7_padding(std::mem::take(&mut *plaintext), 16).map_err(|_| ())
+                    });
                 check_output(name, test, result, &message);
                 if test["result"] == "valid" {
                     let padded = apply_pkcs7_padding(&message, 16).unwrap();
@@ -1076,7 +1078,7 @@ fn kat_wycheproof_aes_gmac() {
                     true,
                     |blocks| encrypt_aes_ecb(&key, blocks),
                 );
-                check_result(name, test, computed.is_ok_and(|out| out == tag));
+                check_result(name, test, computed.is_ok_and(|out| out.as_slice() == tag));
             }
         }
     }
@@ -1113,7 +1115,7 @@ fn kat_wycheproof_aes_key_wrap_and_padding() {
                     check_output(name, test, crypt(&ciphertext, false), &message);
                     if test["result"] == "valid" {
                         assert_eq!(
-                            crypt(&message, true).unwrap(),
+                            crypt(&message, true).unwrap().as_slice(),
                             ciphertext,
                             "{name} tcId {}",
                             test["tcId"]
@@ -1219,7 +1221,7 @@ fn kat_nist_triple_des_ecb_and_cbc() {
             } else {
                 (
                     encrypt_tdes_ecb(&key, &plaintext),
-                    decrypt_tdes_ecb(&key, &ciphertext),
+                    decrypt_tdes_ecb(&key, &ciphertext).map(zeroize::Zeroizing::new),
                 )
             };
             assert_eq!(
@@ -1230,7 +1232,7 @@ fn kat_nist_triple_des_ecb_and_cbc() {
                 test["COUNT"]
             );
             assert_eq!(
-                decrypted.unwrap(),
+                decrypted.unwrap().as_slice(),
                 plaintext,
                 "{} COUNT {}",
                 group["sourceFile"],

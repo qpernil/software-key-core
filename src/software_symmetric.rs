@@ -57,7 +57,7 @@ pub fn cbc_with<E>(
     input: &[u8],
     encrypting: bool,
     mut transform_blocks: impl FnMut(&[u8], bool) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, BlockCipherModeError<E>> {
+) -> Result<Zeroizing<Vec<u8>>, BlockCipherModeError<E>> {
     if block_size == 0 {
         return Err(BlockCipherModeError::InvalidBlockSize);
     }
@@ -68,7 +68,7 @@ pub fn cbc_with<E>(
         return Err(BlockCipherModeError::InvalidDataLength);
     }
     let mut previous = iv.to_vec();
-    let mut output = Vec::with_capacity(input.len());
+    let mut output = Zeroizing::new(Vec::with_capacity(input.len()));
     if encrypting {
         for input_block in input.chunks_exact(block_size) {
             let mixed = Zeroizing::new(
@@ -184,24 +184,28 @@ pub fn remove_pkcs7_padding(
 
 const KEY_WRAP_SEMIBLOCK_SIZE: usize = 8;
 
+type KeyWrapState = ([u8; KEY_WRAP_SEMIBLOCK_SIZE], Zeroizing<Vec<u8>>);
+
 fn key_wrap_rounds<E>(
     mut a: [u8; KEY_WRAP_SEMIBLOCK_SIZE],
-    mut r: Vec<u8>,
+    mut r: Zeroizing<Vec<u8>>,
     encrypting: bool,
     crypt_block: &mut impl FnMut(&[u8], bool) -> Result<Vec<u8>, E>,
-) -> Result<([u8; KEY_WRAP_SEMIBLOCK_SIZE], Vec<u8>), KeyWrapError<E>> {
+) -> Result<KeyWrapState, KeyWrapError<E>> {
     let semiblocks = r.len() / KEY_WRAP_SEMIBLOCK_SIZE;
     if encrypting {
         for round in 0..6 {
             for index in 0..semiblocks {
-                let mut block = a.to_vec();
+                let mut block = Zeroizing::new(a.to_vec());
                 block.extend_from_slice(
                     &r[index * KEY_WRAP_SEMIBLOCK_SIZE..(index + 1) * KEY_WRAP_SEMIBLOCK_SIZE],
                 );
-                let transformed: [u8; AES_BLOCK_SIZE] = crypt_block(&block, true)
-                    .map_err(KeyWrapError::BlockOperation)?
-                    .try_into()
-                    .map_err(|_| KeyWrapError::InvalidBlockOutput)?;
+                let transformed = Zeroizing::new(
+                    crypt_block(&block, true).map_err(KeyWrapError::BlockOperation)?,
+                );
+                if transformed.len() != AES_BLOCK_SIZE {
+                    return Err(KeyWrapError::InvalidBlockOutput);
+                }
                 let counter = semiblocks as u64 * round as u64 + index as u64 + 1;
                 a.copy_from_slice(&transformed[..KEY_WRAP_SEMIBLOCK_SIZE]);
                 for (byte, counter) in a.iter_mut().zip(counter.to_be_bytes()) {
@@ -219,14 +223,16 @@ fn key_wrap_rounds<E>(
                 for (byte, counter) in block.iter_mut().zip(counter.to_be_bytes()) {
                     *byte ^= counter;
                 }
-                let mut block = block.to_vec();
+                let mut block = Zeroizing::new(block.to_vec());
                 block.extend_from_slice(
                     &r[index * KEY_WRAP_SEMIBLOCK_SIZE..(index + 1) * KEY_WRAP_SEMIBLOCK_SIZE],
                 );
-                let transformed: [u8; AES_BLOCK_SIZE] = crypt_block(&block, false)
-                    .map_err(KeyWrapError::BlockOperation)?
-                    .try_into()
-                    .map_err(|_| KeyWrapError::InvalidBlockOutput)?;
+                let transformed = Zeroizing::new(
+                    crypt_block(&block, false).map_err(KeyWrapError::BlockOperation)?,
+                );
+                if transformed.len() != AES_BLOCK_SIZE {
+                    return Err(KeyWrapError::InvalidBlockOutput);
+                }
                 a.copy_from_slice(&transformed[..KEY_WRAP_SEMIBLOCK_SIZE]);
                 r[index * KEY_WRAP_SEMIBLOCK_SIZE..(index + 1) * KEY_WRAP_SEMIBLOCK_SIZE]
                     .copy_from_slice(&transformed[KEY_WRAP_SEMIBLOCK_SIZE..]);
@@ -241,7 +247,7 @@ pub fn key_wrap_with<E>(
     encrypting: bool,
     initial_value: &[u8],
     mut crypt_block: impl FnMut(&[u8], bool) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, KeyWrapError<E>> {
+) -> Result<Zeroizing<Vec<u8>>, KeyWrapError<E>> {
     if initial_value.len() != KEY_WRAP_SEMIBLOCK_SIZE {
         return Err(KeyWrapError::InvalidInitialValue);
     }
@@ -252,10 +258,10 @@ pub fn key_wrap_with<E>(
         let a = initial_value
             .try_into()
             .map_err(|_| KeyWrapError::InvalidInitialValue)?;
-        let (a, r) = key_wrap_rounds(a, input.to_vec(), true, &mut crypt_block)?;
+        let (a, r) = key_wrap_rounds(a, Zeroizing::new(input.to_vec()), true, &mut crypt_block)?;
         let mut output = a.to_vec();
         output.extend_from_slice(&r);
-        return Ok(output);
+        return Ok(Zeroizing::new(output));
     }
     if input.len() < AES_BLOCK_SIZE + KEY_WRAP_SEMIBLOCK_SIZE
         || !input.len().is_multiple_of(KEY_WRAP_SEMIBLOCK_SIZE)
@@ -267,7 +273,7 @@ pub fn key_wrap_with<E>(
         .map_err(|_| KeyWrapError::AuthenticationFailed)?;
     let (a, mut r) = key_wrap_rounds(
         a,
-        input[KEY_WRAP_SEMIBLOCK_SIZE..].to_vec(),
+        Zeroizing::new(input[KEY_WRAP_SEMIBLOCK_SIZE..].to_vec()),
         false,
         &mut crypt_block,
     )?;
@@ -283,7 +289,7 @@ pub fn key_wrap_with_padding_with<E>(
     encrypting: bool,
     alternative_initial_value: &[u8],
     mut crypt_block: impl FnMut(&[u8], bool) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, KeyWrapError<E>> {
+) -> Result<Zeroizing<Vec<u8>>, KeyWrapError<E>> {
     if alternative_initial_value.len() != 4 {
         return Err(KeyWrapError::InvalidInitialValue);
     }
@@ -295,20 +301,21 @@ pub fn key_wrap_with_padding_with<E>(
         let mut a = [0; KEY_WRAP_SEMIBLOCK_SIZE];
         a[..4].copy_from_slice(alternative_initial_value);
         a[4..].copy_from_slice(&(input.len() as u32).to_be_bytes());
-        let mut r = input.to_vec();
+        let mut r = Zeroizing::new(Vec::with_capacity(semiblocks * KEY_WRAP_SEMIBLOCK_SIZE));
+        r.extend_from_slice(input);
         r.resize(semiblocks * KEY_WRAP_SEMIBLOCK_SIZE, 0);
         if semiblocks == 1 {
-            let mut block = a.to_vec();
+            let mut block = Zeroizing::new(a.to_vec());
             block.extend_from_slice(&r);
             let output = crypt_block(&block, true).map_err(KeyWrapError::BlockOperation)?;
             return (output.len() == AES_BLOCK_SIZE)
-                .then_some(output)
+                .then_some(Zeroizing::new(output))
                 .ok_or(KeyWrapError::InvalidBlockOutput);
         }
         let (a, r) = key_wrap_rounds(a, r, true, &mut crypt_block)?;
         let mut output = a.to_vec();
         output.extend_from_slice(&r);
-        return Ok(output);
+        return Ok(Zeroizing::new(output));
     }
     if input.len() < AES_BLOCK_SIZE || !input.len().is_multiple_of(KEY_WRAP_SEMIBLOCK_SIZE) {
         return Err(KeyWrapError::InvalidDataLength);
@@ -317,12 +324,13 @@ pub fn key_wrap_with_padding_with<E>(
     let mut a: [u8; KEY_WRAP_SEMIBLOCK_SIZE] = input[..KEY_WRAP_SEMIBLOCK_SIZE]
         .try_into()
         .map_err(|_| KeyWrapError::AuthenticationFailed)?;
-    let mut r = input[KEY_WRAP_SEMIBLOCK_SIZE..].to_vec();
+    let mut r = Zeroizing::new(input[KEY_WRAP_SEMIBLOCK_SIZE..].to_vec());
     if semiblocks == 1 {
-        let transformed: [u8; AES_BLOCK_SIZE] = crypt_block(input, false)
-            .map_err(KeyWrapError::BlockOperation)?
-            .try_into()
-            .map_err(|_| KeyWrapError::InvalidBlockOutput)?;
+        let transformed =
+            Zeroizing::new(crypt_block(input, false).map_err(KeyWrapError::BlockOperation)?);
+        if transformed.len() != AES_BLOCK_SIZE {
+            return Err(KeyWrapError::InvalidBlockOutput);
+        }
         a.copy_from_slice(&transformed[..KEY_WRAP_SEMIBLOCK_SIZE]);
         r.copy_from_slice(&transformed[KEY_WRAP_SEMIBLOCK_SIZE..]);
     } else {
@@ -513,7 +521,7 @@ pub fn ccm_with<E>(
     input: &[u8],
     encrypting: bool,
     mut crypt: impl FnMut(CcmOperation, &[u8]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, CcmError<E>> {
+) -> Result<Zeroizing<Vec<u8>>, CcmError<E>> {
     if !(7..=13).contains(&nonce.len()) {
         return Err(CcmError::InvalidNonceLength);
     }
@@ -558,12 +566,13 @@ pub fn ccm_with<E>(
             .copy_from_slice(&encoded[encoded.len() - length_bytes..]);
         counter_blocks.extend_from_slice(&block);
     }
-    let key_stream =
-        crypt(CcmOperation::EncryptBlocks, &counter_blocks).map_err(CcmError::BlockOperation)?;
+    let key_stream = Zeroizing::new(
+        crypt(CcmOperation::EncryptBlocks, &counter_blocks).map_err(CcmError::BlockOperation)?,
+    );
     if key_stream.len() != counter_blocks.len() {
         return Err(CcmError::InvalidBlockOutput);
     }
-    let mut transformed = Vec::with_capacity(payload.len());
+    let mut transformed = Zeroizing::new(Vec::with_capacity(payload.len()));
     for (block, key_stream) in payload
         .chunks(AES_BLOCK_SIZE)
         .zip(key_stream[AES_BLOCK_SIZE..].chunks(AES_BLOCK_SIZE))
@@ -602,16 +611,25 @@ pub fn ccm_with<E>(
         let padded_length = mac_input.len().next_multiple_of(AES_BLOCK_SIZE);
         mac_input.resize(padded_length, 0);
     }
+    // Reserve padding before copying plaintext so growth cannot leave a
+    // previous allocation containing unguarded cleartext.
+    mac_input.reserve(plaintext.len() + AES_BLOCK_SIZE - 1);
     mac_input.extend_from_slice(plaintext);
     let padded_length = mac_input.len().next_multiple_of(AES_BLOCK_SIZE);
     mac_input.resize(padded_length, 0);
-    let mac = crypt(CcmOperation::CbcMac, &mac_input).map_err(CcmError::BlockOperation)?;
-    let mac: [u8; AES_BLOCK_SIZE] = mac.try_into().map_err(|_| CcmError::InvalidBlockOutput)?;
-    let tag = mac[..tag_length]
-        .iter()
-        .zip(&key_stream[..tag_length])
-        .map(|(mac, mask)| mac ^ mask)
-        .collect::<Vec<_>>();
+    let mac =
+        Zeroizing::new(crypt(CcmOperation::CbcMac, &mac_input).map_err(CcmError::BlockOperation)?);
+    let mac: &[u8; AES_BLOCK_SIZE] = mac
+        .as_slice()
+        .try_into()
+        .map_err(|_| CcmError::InvalidBlockOutput)?;
+    let tag = Zeroizing::new(
+        mac[..tag_length]
+            .iter()
+            .zip(&key_stream[..tag_length])
+            .map(|(mac, mask)| mac ^ mask)
+            .collect::<Vec<_>>(),
+    );
 
     if let Some(supplied_tag) = supplied_tag {
         if !bool::from(tag.as_slice().ct_eq(supplied_tag)) {
@@ -625,10 +643,14 @@ pub fn ccm_with<E>(
     }
 }
 
-fn ghash(key: [u8; AES_BLOCK_SIZE], aad: &[u8], ciphertext: &[u8]) -> Option<[u8; AES_BLOCK_SIZE]> {
+fn ghash(
+    key: &[u8; AES_BLOCK_SIZE],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Option<[u8; AES_BLOCK_SIZE]> {
     let aad_bits = u64::try_from(aad.len().checked_mul(8)?).ok()?;
     let ciphertext_bits = u64::try_from(ciphertext.len().checked_mul(8)?).ok()?;
-    let mut hash = GHash::new(&key.into());
+    let mut hash = GHash::new(key.into());
     hash.update_padded(aad);
     hash.update_padded(ciphertext);
     let mut lengths = [0; AES_BLOCK_SIZE];
@@ -671,7 +693,7 @@ pub fn gcm_with<E>(
     input: &[u8],
     encrypting: bool,
     encrypt_blocks: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, GcmError<E>> {
+) -> Result<Zeroizing<Vec<u8>>, GcmError<E>> {
     gcm_with_policy(
         GcmTagPolicy::General,
         iv,
@@ -692,7 +714,7 @@ pub fn gcm_with_policy<E>(
     input: &[u8],
     encrypting: bool,
     mut encrypt_blocks: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, GcmError<E>> {
+) -> Result<Zeroizing<Vec<u8>>, GcmError<E>> {
     if iv.is_empty() {
         return Err(GcmError::InvalidIvLength);
     }
@@ -714,34 +736,36 @@ pub fn gcm_with_policy<E>(
         return Err(GcmError::InputTooLong);
     }
 
-    let hash_subkey = encrypt_blocks(&[0; AES_BLOCK_SIZE]).map_err(GcmError::BlockOperation)?;
-    let hash_subkey: [u8; AES_BLOCK_SIZE] = hash_subkey
+    let hash_subkey =
+        Zeroizing::new(encrypt_blocks(&[0; AES_BLOCK_SIZE]).map_err(GcmError::BlockOperation)?);
+    let hash_subkey: &[u8; AES_BLOCK_SIZE] = hash_subkey
         .as_slice()
         .try_into()
         .map_err(|_| GcmError::InvalidBlockOutput)?;
-    let mut initial_counter = if iv.len() == 12 {
+    let mut initial_counter = Zeroizing::new(if iv.len() == 12 {
         let mut counter = [0; AES_BLOCK_SIZE];
         counter[..12].copy_from_slice(iv);
         counter[15] = 1;
         counter
     } else {
         ghash(hash_subkey, &[], iv).ok_or(GcmError::InputTooLong)?
-    };
+    });
 
     let counter_capacity = (block_count + 1)
         .checked_mul(AES_BLOCK_SIZE)
         .ok_or(GcmError::InputTooLong)?;
-    let mut counter_blocks = Vec::with_capacity(counter_capacity);
-    counter_blocks.extend_from_slice(&initial_counter);
+    let mut counter_blocks = Zeroizing::new(Vec::with_capacity(counter_capacity));
+    counter_blocks.extend_from_slice(initial_counter.as_slice());
     for _ in 0..block_count {
         increment_gcm_counter(&mut initial_counter);
-        counter_blocks.extend_from_slice(&initial_counter);
+        counter_blocks.extend_from_slice(initial_counter.as_slice());
     }
-    let encrypted_counters = encrypt_blocks(&counter_blocks).map_err(GcmError::BlockOperation)?;
+    let encrypted_counters =
+        Zeroizing::new(encrypt_blocks(&counter_blocks).map_err(GcmError::BlockOperation)?);
     if encrypted_counters.len() != counter_blocks.len() {
         return Err(GcmError::InvalidBlockOutput);
     }
-    let mut transformed = Vec::with_capacity(payload.len());
+    let mut transformed = Zeroizing::new(Vec::with_capacity(payload.len()));
     for (block, key_stream) in payload
         .chunks(AES_BLOCK_SIZE)
         .zip(encrypted_counters[AES_BLOCK_SIZE..].chunks(AES_BLOCK_SIZE))
@@ -754,12 +778,12 @@ pub fn gcm_with_policy<E>(
         );
     }
     let ciphertext = if encrypting { &transformed } else { payload };
-    let hash = ghash(hash_subkey, aad, ciphertext).ok_or(GcmError::InputTooLong)?;
-    let mut full_tag = [0; AES_BLOCK_SIZE];
+    let hash = Zeroizing::new(ghash(hash_subkey, aad, ciphertext).ok_or(GcmError::InputTooLong)?);
+    let mut full_tag = Zeroizing::new([0; AES_BLOCK_SIZE]);
     for ((output, mask), value) in full_tag
         .iter_mut()
         .zip(&encrypted_counters[..AES_BLOCK_SIZE])
-        .zip(hash)
+        .zip(hash.iter())
     {
         *output = mask ^ value;
     }
@@ -795,12 +819,15 @@ pub fn wrap_aes_kwp(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SoftwareSym
     Ok(result.to_vec())
 }
 
-pub fn unwrap_aes_kwp(key: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, SoftwareSymmetricError> {
+pub fn unwrap_aes_kwp(
+    key: &[u8],
+    wrapped: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, SoftwareSymmetricError> {
     let output_length = wrapped
         .len()
         .checked_sub(8)
         .ok_or(SoftwareSymmetricError::InvalidDataLength)?;
-    let mut output = vec![0; output_length];
+    let mut output = Zeroizing::new(vec![0; output_length]);
     let result = match key.len() {
         16 => <aes_kw::KwpAes128 as aes_kw::KeyInit>::new_from_slice(key)
             .unwrap()
@@ -814,7 +841,9 @@ pub fn unwrap_aes_kwp(key: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, SoftwareSym
         _ => return Err(SoftwareSymmetricError::InvalidKeyLength),
     }
     .map_err(|_| SoftwareSymmetricError::AuthenticationFailed)?;
-    Ok(result.to_vec())
+    let length = result.len();
+    output.truncate(length);
+    Ok(output)
 }
 
 pub const AES_CCM_NONCE_SIZE: usize = 13;
@@ -850,7 +879,7 @@ pub fn decrypt_yubico_otp_aead(
     key: &[u8],
     nonce: &[u8],
     ciphertext_and_tag: &[u8],
-) -> Result<Vec<u8>, SoftwareSymmetricError> {
+) -> Result<Zeroizing<Vec<u8>>, SoftwareSymmetricError> {
     if nonce.len() != AES_CCM_NONCE_SIZE {
         return Err(SoftwareSymmetricError::InvalidIvLength);
     }
@@ -863,6 +892,7 @@ pub fn decrypt_yubico_otp_aead(
             Ccm::<$cipher, ccm::consts::U8, U13>::new_from_slice(key)
                 .unwrap()
                 .decrypt(nonce, ciphertext_and_tag)
+                .map(Zeroizing::new)
                 .map_err(|_| SoftwareSymmetricError::AuthenticationFailed)
         };
     }
@@ -904,7 +934,7 @@ pub fn decrypt_aes_ccm(
     key: &[u8],
     nonce: &[u8],
     ciphertext_and_tag: &[u8],
-) -> Result<Vec<u8>, SoftwareSymmetricError> {
+) -> Result<Zeroizing<Vec<u8>>, SoftwareSymmetricError> {
     if nonce.len() != AES_CCM_NONCE_SIZE {
         return Err(SoftwareSymmetricError::InvalidIvLength);
     }
@@ -916,14 +946,17 @@ pub fn decrypt_aes_ccm(
         16 => Ccm::<Aes128, U16, U13>::new_from_slice(key)
             .unwrap()
             .decrypt(nonce, ciphertext_and_tag)
+            .map(Zeroizing::new)
             .map_err(|_| SoftwareSymmetricError::AuthenticationFailed),
         24 => Ccm::<Aes192, U16, U13>::new_from_slice(key)
             .unwrap()
             .decrypt(nonce, ciphertext_and_tag)
+            .map(Zeroizing::new)
             .map_err(|_| SoftwareSymmetricError::AuthenticationFailed),
         32 => Ccm::<Aes256, U16, U13>::new_from_slice(key)
             .unwrap()
             .decrypt(nonce, ciphertext_and_tag)
+            .map(Zeroizing::new)
             .map_err(|_| SoftwareSymmetricError::AuthenticationFailed),
         _ => Err(SoftwareSymmetricError::InvalidKeyLength),
     }
@@ -1041,6 +1074,7 @@ pub fn encrypt_aes_cbc(
         debug_assert!(encrypting);
         encrypt_aes_ecb(key, blocks)
     })
+    .map(|mut ciphertext| std::mem::take(&mut *ciphertext))
     .map_err(map_software_block_mode_error)
 }
 
@@ -1048,7 +1082,7 @@ pub fn decrypt_aes_cbc(
     key: &[u8],
     iv: &[u8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, SoftwareSymmetricError> {
+) -> Result<Zeroizing<Vec<u8>>, SoftwareSymmetricError> {
     cbc_with(
         AES_BLOCK_SIZE,
         iv,
@@ -1116,14 +1150,14 @@ pub fn encrypt_tdes_cbc(
     iv: &[u8; TDES_BLOCK_SIZE],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SoftwareSymmetricError> {
-    crypt_tdes_cbc(key, iv, plaintext, true)
+    crypt_tdes_cbc(key, iv, plaintext, true).map(|mut ciphertext| std::mem::take(&mut *ciphertext))
 }
 
 pub fn decrypt_tdes_cbc(
     key: &[u8],
     iv: &[u8; TDES_BLOCK_SIZE],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, SoftwareSymmetricError> {
+) -> Result<Zeroizing<Vec<u8>>, SoftwareSymmetricError> {
     crypt_tdes_cbc(key, iv, ciphertext, false)
 }
 
@@ -1132,7 +1166,7 @@ fn crypt_tdes_cbc(
     iv: &[u8; TDES_BLOCK_SIZE],
     input: &[u8],
     encrypting: bool,
-) -> Result<Vec<u8>, SoftwareSymmetricError> {
+) -> Result<Zeroizing<Vec<u8>>, SoftwareSymmetricError> {
     cbc_with(
         TDES_BLOCK_SIZE,
         iv,
@@ -1321,7 +1355,10 @@ mod tests {
         ));
         let ciphertext = encrypt_aes_cbc(&key, &iv, &plaintext).unwrap();
         assert_eq!(ciphertext, expected);
-        assert_eq!(decrypt_aes_cbc(&key, &iv, &ciphertext).unwrap(), plaintext);
+        assert_eq!(
+            decrypt_aes_cbc(&key, &iv, &ciphertext).unwrap().as_slice(),
+            plaintext
+        );
     }
 
     #[test]
@@ -1370,14 +1407,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            encrypted,
+            encrypted.as_slice(),
             hex("0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
         );
         assert_eq!(
             gcm_with(&[0; 12], &[], 128, &encrypted, false, |blocks| {
                 encrypt_aes_ecb(&zero_key, blocks)
             })
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
             [0; 16]
         );
         *encrypted.last_mut().unwrap() ^= 1;
@@ -1402,7 +1440,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            encrypted,
+            encrypted.as_slice(),
             hex(concat!(
                 "61353b4c2806934a777ff51fa22a4755",
                 "699b2a714fcdc6f83766e5f97b6c7423",
@@ -1415,7 +1453,8 @@ mod tests {
             gcm_with(&iv, &aad, 128, &encrypted, false, |blocks| {
                 encrypt_aes_ecb(&key, blocks)
             })
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
             plaintext
         );
     }
@@ -1457,7 +1496,9 @@ mod tests {
             let mut encrypted = encrypt_aes_ccm(&key, &nonce, b"wrapped payload").unwrap();
             assert_eq!(encrypted.len(), 15 + AES_CCM_TAG_SIZE);
             assert_eq!(
-                decrypt_aes_ccm(&key, &nonce, &encrypted).unwrap(),
+                decrypt_aes_ccm(&key, &nonce, &encrypted)
+                    .unwrap()
+                    .as_slice(),
                 b"wrapped payload"
             );
             encrypted[0] ^= 1;
@@ -1484,9 +1525,11 @@ mod tests {
         };
         let ciphertext =
             ccm_with(plaintext.len(), &nonce, &aad, 8, &plaintext, true, crypt).unwrap();
-        assert_eq!(ciphertext, expected);
+        assert_eq!(ciphertext.as_slice(), expected);
         assert_eq!(
-            ccm_with(plaintext.len(), &nonce, &aad, 8, &ciphertext, false, crypt,).unwrap(),
+            ccm_with(plaintext.len(), &nonce, &aad, 8, &ciphertext, false, crypt,)
+                .unwrap()
+                .as_slice(),
             plaintext
         );
     }
@@ -1496,7 +1539,10 @@ mod tests {
         for key in [vec![1; 16], vec![2; 24], vec![3; 32]] {
             for plaintext in [b"one".as_slice(), b"exactly-16-bytes".as_slice()] {
                 let mut wrapped = wrap_aes_kwp(&key, plaintext).unwrap();
-                assert_eq!(unwrap_aes_kwp(&key, &wrapped).unwrap(), plaintext);
+                assert_eq!(
+                    unwrap_aes_kwp(&key, &wrapped).unwrap().as_slice(),
+                    plaintext
+                );
                 wrapped[0] ^= 1;
                 assert_eq!(
                     unwrap_aes_kwp(&key, &wrapped),
@@ -1519,7 +1565,7 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(wrapped, expected);
+        assert_eq!(wrapped.as_slice(), expected);
         assert_eq!(
             key_wrap_with(&wrapped, false, &[0xa6; 8], |block, encrypting| {
                 if encrypting {
@@ -1528,7 +1574,8 @@ mod tests {
                     decrypt_aes_ecb(&key, block)
                 }
             })
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
             plaintext
         );
     }
@@ -1540,7 +1587,10 @@ mod tests {
         let plaintext = b"sixteen-byte-msg";
         let ciphertext = encrypt_tdes_cbc(&key, &iv, plaintext).unwrap();
         assert_ne!(ciphertext, plaintext);
-        assert_eq!(decrypt_tdes_cbc(&key, &iv, &ciphertext).unwrap(), plaintext);
+        assert_eq!(
+            decrypt_tdes_cbc(&key, &iv, &ciphertext).unwrap().as_slice(),
+            plaintext
+        );
         assert_eq!(
             cmac_with(TDES_BLOCK_SIZE, plaintext, |blocks| {
                 encrypt_tdes_ecb(&key, blocks)
@@ -1558,7 +1608,9 @@ mod tests {
             let encrypted = encrypt_yubico_otp_aead(&key, &nonce, &[0x55; 22]).unwrap();
             assert_eq!(encrypted.len(), 22 + YUBICO_OTP_TAG_SIZE);
             assert_eq!(
-                decrypt_yubico_otp_aead(&key, &nonce, &encrypted).unwrap(),
+                decrypt_yubico_otp_aead(&key, &nonce, &encrypted)
+                    .unwrap()
+                    .as_slice(),
                 [0x55; 22]
             );
         }

@@ -230,6 +230,9 @@ Raw ECDSA signing rejects prehashes wider than the curve field in bytes.
 Pass the original SHA-512 digest for P-521 without padding. Protocol adapters
 that accept a wider hash on smaller curves apply ECDSA truncation before signing.
 
+The CBC, CCM, GCM and key-wrap constructions return `Zeroizing<Vec<u8>>`
+for both directions. Borrow output as a slice and keep the guard until the
+last use. Any copy made for a protocol response has its own lifetime.
 `gcm_with` accepts 96, 104, 112, 120 and 128-bit tags. Only protocols with
 the message and key usage limits in [NIST SP 800-38D, Appendix C](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38D.pdf)
 should use `gcm_with_policy` with `GcmTagPolicy::AllowShort` for 32 or 64 bits.

@@ -33,7 +33,14 @@ pub fn pad_iso7816(data: &[u8]) -> Vec<u8> {
     output
 }
 
-pub fn unpad_iso7816(mut data: Vec<u8>) -> Result<Vec<u8>, SecureChannelCryptoError> {
+pub fn unpad_iso7816(data: Vec<u8>) -> Result<Vec<u8>, SecureChannelCryptoError> {
+    unpad_iso7816_secret(Zeroizing::new(data)).map(|mut clear| std::mem::take(&mut *clear))
+}
+
+/// Preserve ownership of the zeroizing allocation when removing channel padding.
+pub fn unpad_iso7816_secret(
+    mut data: Zeroizing<Vec<u8>>,
+) -> Result<Zeroizing<Vec<u8>>, SecureChannelCryptoError> {
     let marker = data
         .iter()
         .rposition(|byte| *byte != 0)
