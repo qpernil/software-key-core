@@ -49,8 +49,8 @@ pbkdf2 = { version = "0.13.0", features = ["hmac"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "precomputed-tables", "std"] }
 p224 = { version = "0.14.0-rc.15", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "precomputed-tables", "std"] }
-p521 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
-ecdsa = "0.17.0"
+p521 = { version = "0.14.1", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
+ecdsa = "0.17.1"
 elliptic-curve = { version = "0.14.3", features = ["ecdh", "pkcs8"] }
 primefield = "0.14.0"
 primeorder = "0.14.0"
