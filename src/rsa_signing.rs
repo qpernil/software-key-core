@@ -6,6 +6,7 @@
 
 use rsa::{BoxedUint, PrivateKey, PublicKey, traits::PublicKeyParts};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater};
+use zeroize::Zeroizing;
 
 pub use crate::digest::HashAlgorithm as RsaHashAlgorithm;
 
@@ -233,7 +234,7 @@ fn mgf1(
 
 /// Validate and remove an RSAES-PKCS1-v1_5 type-2 encoding produced by a raw
 /// RSA private operation.
-pub fn rsa_pkcs1v15_unpad(encoded: &[u8]) -> Result<Vec<u8>, RsaConstructionError> {
+pub fn rsa_pkcs1v15_unpad(encoded: &[u8]) -> Result<Zeroizing<Vec<u8>>, RsaConstructionError> {
     if encoded.len() < 11 {
         return Err(RsaConstructionError::OperationFailed);
     }
@@ -250,7 +251,7 @@ pub fn rsa_pkcs1v15_unpad(encoded: &[u8]) -> Result<Vec<u8>, RsaConstructionErro
     if !bool::from(valid) {
         return Err(RsaConstructionError::OperationFailed);
     }
-    Ok(encoded[separator as usize + 1..].to_vec())
+    Ok(Zeroizing::new(encoded[separator as usize + 1..].to_vec()))
 }
 
 pub fn rsa_pkcs1v15_pad(
@@ -327,8 +328,10 @@ pub fn oaep_decrypt_with<E>(
     label_digest: &[u8],
     mgf_hash: RsaHashAlgorithm,
     mut private_operation: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, AsymmetricConstructionError<E>> {
-    let encoded = private_operation(ciphertext).map_err(AsymmetricConstructionError::Operation)?;
+) -> Result<Zeroizing<Vec<u8>>, AsymmetricConstructionError<E>> {
+    let encoded = Zeroizing::new(
+        private_operation(ciphertext).map_err(AsymmetricConstructionError::Operation)?,
+    );
     if encoded.len() != modulus_size {
         return Err(AsymmetricConstructionError::InvalidOperationOutput);
     }
@@ -340,8 +343,10 @@ pub fn pkcs1v15_decrypt_with<E>(
     modulus_size: usize,
     ciphertext: &[u8],
     mut private_operation: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, AsymmetricConstructionError<E>> {
-    let encoded = private_operation(ciphertext).map_err(AsymmetricConstructionError::Operation)?;
+) -> Result<Zeroizing<Vec<u8>>, AsymmetricConstructionError<E>> {
+    let encoded = Zeroizing::new(
+        private_operation(ciphertext).map_err(AsymmetricConstructionError::Operation)?,
+    );
     if encoded.len() != modulus_size {
         return Err(AsymmetricConstructionError::InvalidOperationOutput);
     }
@@ -352,24 +357,28 @@ pub fn rsa_oaep_unpad_digest(
     encoded: &[u8],
     label_digest: &[u8],
     mgf_hash: RsaHashAlgorithm,
-) -> Result<Vec<u8>, RsaConstructionError> {
+) -> Result<Zeroizing<Vec<u8>>, RsaConstructionError> {
     let hash_length = label_digest.len();
     if encoded.len() < 2 * hash_length + 2 || hash_length == 0 {
         return Err(RsaConstructionError::OperationFailed);
     }
     let (masked_seed, masked_db) = encoded[1..].split_at(hash_length);
-    let seed_mask = mgf1(masked_db, hash_length, mgf_hash)?;
-    let seed = masked_seed
-        .iter()
-        .zip(seed_mask)
-        .map(|(value, mask)| value ^ mask)
-        .collect::<Vec<_>>();
-    let db_mask = mgf1(&seed, masked_db.len(), mgf_hash)?;
-    let db = masked_db
-        .iter()
-        .zip(db_mask)
-        .map(|(value, mask)| value ^ mask)
-        .collect::<Vec<_>>();
+    let seed_mask = Zeroizing::new(mgf1(masked_db, hash_length, mgf_hash)?);
+    let seed = Zeroizing::new(
+        masked_seed
+            .iter()
+            .zip(seed_mask.iter())
+            .map(|(value, mask)| value ^ mask)
+            .collect::<Vec<_>>(),
+    );
+    let db_mask = Zeroizing::new(mgf1(&seed, masked_db.len(), mgf_hash)?);
+    let db = Zeroizing::new(
+        masked_db
+            .iter()
+            .zip(db_mask.iter())
+            .map(|(value, mask)| value ^ mask)
+            .collect::<Vec<_>>(),
+    );
     let mut valid = encoded[0].ct_eq(&0) & db[..hash_length].ct_eq(label_digest);
     let rest = &db[hash_length..];
     let mut looking = Choice::from(1);
@@ -386,7 +395,7 @@ pub fn rsa_oaep_unpad_digest(
     if !bool::from(valid) {
         return Err(RsaConstructionError::OperationFailed);
     }
-    Ok(rest[separator as usize + 1..].to_vec())
+    Ok(Zeroizing::new(rest[separator as usize + 1..].to_vec()))
 }
 
 pub fn rsa_oaep_pad_digest(
@@ -424,7 +433,7 @@ pub fn rsa_oaep_pad_digest(
 pub fn rsa_decrypt_pkcs1v15(
     key: &PrivateKey,
     ciphertext: &[u8],
-) -> Result<Vec<u8>, RsaConstructionError> {
+) -> Result<Zeroizing<Vec<u8>>, RsaConstructionError> {
     if ciphertext.len() != key.size() {
         return Err(RsaConstructionError::InputTooLong);
     }
@@ -446,11 +455,12 @@ pub fn rsa_decrypt_oaep_digest(
     ciphertext: &[u8],
     label_digest: &[u8],
     mgf_hash: RsaHashAlgorithm,
-) -> Result<Vec<u8>, RsaConstructionError> {
+) -> Result<Zeroizing<Vec<u8>>, RsaConstructionError> {
     if ciphertext.len() != key.size() || !matches!(label_digest.len(), 20 | 28 | 32 | 48 | 64) {
         return Err(RsaConstructionError::InputTooLong);
     }
-    rsa_oaep_unpad_digest(&private_operation(key, ciphertext)?, label_digest, mgf_hash)
+    let encoded = Zeroizing::new(private_operation(key, ciphertext)?);
+    rsa_oaep_unpad_digest(&encoded, label_digest, mgf_hash)
 }
 
 pub fn rsa_encrypt_oaep_digest(
@@ -690,7 +700,8 @@ mod tests {
                 RsaHashAlgorithm::Sha256,
                 |value| private_operation(&private, value),
             )
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
             b"secret"
         );
     }
@@ -698,7 +709,7 @@ mod tests {
     #[test]
     fn pkcs1_and_oaep_padding_reject_malformed_encodings() {
         let pkcs1 = rsa_pkcs1v15_pad(b"secret", 64).unwrap();
-        assert_eq!(rsa_pkcs1v15_unpad(&pkcs1).unwrap(), b"secret");
+        assert_eq!(rsa_pkcs1v15_unpad(&pkcs1).unwrap().as_slice(), b"secret");
         for malformed in [
             vec![0; 10],
             vec![0, 1, 0xff, 0xff, 0, 1, 2, 3, 4, 5, 6],
@@ -715,7 +726,9 @@ mod tests {
         let encoded =
             rsa_oaep_pad_digest(b"secret", 128, &label, RsaHashAlgorithm::Sha256).unwrap();
         assert_eq!(
-            rsa_oaep_unpad_digest(&encoded, &label, RsaHashAlgorithm::Sha256).unwrap(),
+            rsa_oaep_unpad_digest(&encoded, &label, RsaHashAlgorithm::Sha256)
+                .unwrap()
+                .as_slice(),
             b"secret"
         );
         let wrong_label = RsaHashAlgorithm::Sha256.digest(b"other label");

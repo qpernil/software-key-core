@@ -1705,9 +1705,7 @@ impl SoftwareSigningKey {
         let Self::Rsa(key) = self else {
             return Err(SoftwareSigningError::AlgorithmMismatch);
         };
-        rsa_decrypt_pkcs1v15(key, ciphertext)
-            .map(Zeroizing::new)
-            .map_err(map_rsa_signing_error)
+        rsa_decrypt_pkcs1v15(key, ciphertext).map_err(map_rsa_signing_error)
     }
 
     pub fn decrypt_rsa_oaep_digest(
@@ -1720,7 +1718,6 @@ impl SoftwareSigningKey {
             return Err(SoftwareSigningError::AlgorithmMismatch);
         };
         rsa_decrypt_oaep_digest(key, ciphertext, label_digest, mgf_hash)
-            .map(Zeroizing::new)
             .map_err(map_rsa_signing_error)
     }
 
