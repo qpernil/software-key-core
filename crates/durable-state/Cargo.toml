@@ -10,3 +10,6 @@ publish = false
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+[lints]
+workspace = true

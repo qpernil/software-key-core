@@ -1,7 +1,6 @@
 use crate::replace_file_atomically;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -42,10 +41,8 @@ impl StateLock {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|error| lock_error(&path, "open", error))?;
-        // SAFETY: file owns a valid descriptor for the duration of this call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(lock_error(&path, "acquire", io::Error::last_os_error()));
-        }
+        file.try_lock()
+            .map_err(|error| lock_error(&path, "acquire", error.into()))?;
         Ok(Self { _file: file, path })
     }
 
@@ -59,12 +56,8 @@ impl Drop for StateLock {
         // Closing only this descriptor can leave flock held by a descriptor
         // inherited during another thread's fork/exec. End the guard's lock
         // ownership explicitly before File closes its descriptor.
-        loop {
-            // SAFETY: the owned File remains open for the entire destructor.
-            if unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) } == 0 {
-                break;
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+        while let Err(error) = self._file.unlock() {
+            if error.kind() != io::ErrorKind::Interrupted {
                 break;
             }
         }
@@ -463,8 +456,6 @@ mod tests {
 
     #[test]
     fn state_lock_releases_while_an_inherited_descriptor_remains_open() {
-        use std::os::fd::FromRawFd;
-
         let directory = std::env::temp_dir().join(format!(
             "durable-state-lock-inherited-{}",
             std::process::id()
@@ -473,13 +464,9 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("device.lock");
         let first = StateLock::acquire(path.clone()).unwrap();
-        // dup retains the same open file description that a forked child
-        // inherits before exec closes its close-on-exec descriptors.
-        // SAFETY: first owns a valid descriptor; dup creates a separate owned handle.
-        let descriptor = unsafe { libc::dup(first._file.as_raw_fd()) };
-        assert!(descriptor >= 0, "duplicate the owned lock descriptor");
-        // SAFETY: dup returned a new descriptor; this File owns it exclusively.
-        let inherited = unsafe { File::from_raw_fd(descriptor) };
+        // A clone shares the open file description just like a descriptor
+        // inherited between fork and exec.
+        let inherited = first._file.try_clone().unwrap();
 
         drop(first);
         let reacquired = StateLock::acquire(path.clone());
