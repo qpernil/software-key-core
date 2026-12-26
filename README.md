@@ -109,6 +109,13 @@ hash OID. Pure ML-DSA uses the existing message operations. Context length is
 0–255 bytes inclusive for both modes. `MlDsaPrehash::context` exposes clonable
 incremental SHA-2/SHA-3/SHAKE hashing; `digest` supplies the one-shot equivalent.
 
+`MlDsaPrivateKey::sign_external_mu` accepts an exact 64-byte FIPS 204
+message representative μ and uses randomized signing. The caller must
+incorporate the public-key hash, domain, context and message into μ.
+The signer cannot validate those inputs from μ alone. It signs μ directly
+without repeating message formatting or hashing. For a caller-computed
+message digest, use `sign_prehash` instead.
+
 ### SLH-DSA
 
 The `slh-dsa` feature exposes all twelve FIPS 205 SHA-2 and SHAKE parameter

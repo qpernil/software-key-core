@@ -786,6 +786,26 @@ impl MlDsaPrivateKey {
         }
     }
 
+    /// Sign a caller-computed FIPS 204 message representative μ with fresh randomness.
+    /// The caller is responsible for binding μ to this public key, the signing
+    /// domain, context and message. The signer cannot check that binding.
+    pub fn sign_external_mu(&self, mu: &[u8; 64]) -> Result<Vec<u8>, MlDsaError> {
+        let mu = (*mu).into();
+        macro_rules! sign {
+            ($key:expr) => {
+                $key.expanded_key()
+                    .sign_mu_randomized(&mu, &mut getrandom::SysRng)
+                    .map(|signature| signature.encode().to_vec())
+                    .map_err(|_| MlDsaError::SigningFailed)
+            };
+        }
+        match self {
+            Self::MlDsa44(key) => sign!(key),
+            Self::MlDsa65(key) => sign!(key),
+            Self::MlDsa87(key) => sign!(key),
+        }
+    }
+
     /// Sign an already hashed message using FIPS 204 HashML-DSA.
     pub fn sign_prehash(
         &self,
@@ -1379,6 +1399,38 @@ mod tests {
                 &randomized,
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn external_mu_signatures_verify_against_the_original_message_and_context() {
+        let shake256 = MlDsaPrehash::from_id(12).unwrap();
+        for parameters in [
+            MlDsaParameterSet::MlDsa44,
+            MlDsaParameterSet::MlDsa65,
+            MlDsaParameterSet::MlDsa87,
+        ] {
+            let key = MlDsaPrivateKey::from_seed(parameters, [7; 32]);
+            let public = key.public_key();
+            let expanded =
+                MlDsaPrivateKey::from_expanded_private_key(parameters, &key.expanded_private_key())
+                    .unwrap();
+            // FIPS 204 pure mode: SHAKE256(tr || 00 || len(ctx) || ctx || M, 64).
+            let tr = shake256.digest(&public);
+            let mut state = shake256.context();
+            state.update(&tr);
+            state.update(b"\x00\x03ctxmessage");
+            let mu: [u8; 64] = state.finalize().try_into().unwrap();
+            for key in [key, expanded] {
+                let signature = key.sign_external_mu(&mu).unwrap();
+                verify_ml_dsa(parameters, &public, b"message", b"ctx", &signature).unwrap();
+                assert!(verify_ml_dsa(parameters, &public, b"message", b"", &signature).is_err());
+                assert!(verify_ml_dsa(parameters, &public, &mu, b"", &signature).is_err());
+                let mut changed = mu;
+                changed[0] ^= 1;
+                let other = key.sign_external_mu(&changed).unwrap();
+                assert!(verify_ml_dsa(parameters, &public, b"message", b"ctx", &other).is_err());
+            }
         }
     }
 
