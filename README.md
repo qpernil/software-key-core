@@ -105,7 +105,7 @@ tests, including signing/decryption or decapsulation after the original is dropp
 `MlDsaPrivateKey::sign_prehash` and `verify_ml_dsa_prehash` implement FIPS 204
 HashML-DSA for caller-computed digests. `MlDsaPrehash` validates SHA-2, SHA-3,
 and SHAKE digest lengths and constructs the domain separator, context, and DER
-hash OID. Pure ML-DSA uses the existing message operations. Context length is
+hash OID. Context length is
 0–255 bytes inclusive for both modes. `MlDsaPrehash::context` exposes clonable
 incremental SHA-2/SHA-3/SHAKE hashing; `digest` supplies the one-shot equivalent.
 
@@ -113,8 +113,23 @@ incremental SHA-2/SHA-3/SHAKE hashing; `digest` supplies the one-shot equivalent
 message representative μ and uses randomized signing. The caller must
 incorporate the public-key hash, domain, context and message into μ.
 The signer cannot validate those inputs from μ alone. It signs μ directly
-without repeating message formatting or hashing. For a caller-computed
-message digest, use `sign_prehash` instead.
+without repeating message formatting or hashing. The explicit deterministic
+variant is `sign_external_mu_deterministic`.
+`sign_external_mu_with_randomization` accepts all three `MlDsaRandomization`
+policies. `Randomized` reports `RandomnessUnavailable` if fresh randomness
+fails, while `HedgePreferred` allows deterministic fallback. `Deterministic`
+skips the RNG.
+
+For pure ML-DSA, `MlDsaParameterSet::message_mu` initializes a constant-size
+SHAKE256 state with the raw public key hash, domain and context. Feed the
+original message to `MlDsaMuContext::update` in any number of chunks and
+call `finalize` to obtain μ. A verifier can pass its independently computed
+representative to `verify_ml_dsa_mu`. The verifier must compute μ from the
+expected public key, context and message.
+
+For HashML-DSA, `MlDsaParameterSet::prehash_mu` computes μ from the raw public key,
+digest, context and hash algorithm. A local signer can use `sign_prehash`
+directly.
 
 ### SLH-DSA
 

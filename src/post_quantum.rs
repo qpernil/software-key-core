@@ -430,12 +430,71 @@ impl MlDsaParameterSet {
         }
     }
 
+    fn mu_prefix(self, public_key: &[u8]) -> Result<MlDsaMuContext, MlDsaError> {
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        if public_key.len() != self.public_key_length() {
+            return Err(MlDsaError::InvalidPublicKey);
+        }
+        let mut tr = [0u8; 64];
+        sha3::Shake256::default()
+            .chain(public_key)
+            .finalize_xof()
+            .read(&mut tr);
+        Ok(MlDsaMuContext(sha3::Shake256::default().chain(tr)))
+    }
+
+    /// Start a pure ML-DSA representative bound to the raw public key and context.
+    /// Supply the original message in any number of chunks, including none.
+    pub fn message_mu(
+        self,
+        public_key: &[u8],
+        context: &[u8],
+    ) -> Result<MlDsaMuContext, MlDsaError> {
+        let length = u8::try_from(context.len()).map_err(|_| MlDsaError::InvalidContext)?;
+        let mut state = self.mu_prefix(public_key)?;
+        state.update(&[0, length]);
+        state.update(context);
+        Ok(state)
+    }
+
+    /// Compute the FIPS 204 HashML-DSA representative for external signing.
+    /// The public key is the raw encoded verification key, without an SPKI wrapper.
+    pub fn prehash_mu(
+        self,
+        public_key: &[u8],
+        digest: &[u8],
+        context: &[u8],
+        hash: MlDsaPrehash,
+    ) -> Result<[u8; 64], MlDsaError> {
+        let mut state = self.mu_prefix(public_key)?;
+        state.update(&hash.encode(digest, context)?);
+        Ok(state.finalize())
+    }
+
     pub const fn signature_length(self) -> usize {
         match self {
             Self::MlDsa44 => 2_420,
             Self::MlDsa65 => 3_309,
             Self::MlDsa87 => 4_627,
         }
+    }
+}
+
+/// Incremental FIPS 204 message representative. Its size is independent of the message.
+#[derive(Clone)]
+pub struct MlDsaMuContext(sha3::Shake256);
+
+impl MlDsaMuContext {
+    pub fn update(&mut self, chunk: &[u8]) {
+        use sha3::digest::Update;
+        self.0.update(chunk);
+    }
+
+    pub fn finalize(self) -> [u8; 64] {
+        use sha3::digest::{ExtendableOutput, XofReader};
+        let mut mu = [0; 64];
+        self.0.finalize_xof().read(&mut mu);
+        mu
     }
 }
 
@@ -790,13 +849,61 @@ impl MlDsaPrivateKey {
     /// The caller is responsible for binding μ to this public key, the signing
     /// domain, context and message. The signer cannot check that binding.
     pub fn sign_external_mu(&self, mu: &[u8; 64]) -> Result<Vec<u8>, MlDsaError> {
+        self.sign_external_mu_with_randomization(mu, MlDsaRandomization::Randomized)
+            .map_err(|_| MlDsaError::SigningFailed)
+    }
+
+    /// Sign a caller-bound μ with the requested randomness policy. Only
+    /// HedgePreferred permits deterministic fallback if randomness fails.
+    pub fn sign_external_mu_with_randomization(
+        &self,
+        mu: &[u8; 64],
+        mode: MlDsaRandomization,
+    ) -> Result<Vec<u8>, MlDsaError> {
+        self.sign_external_mu_with_rng(mu, mode, &mut getrandom::SysRng)
+    }
+
+    fn sign_external_mu_with_rng(
+        &self,
+        mu: &[u8; 64],
+        mode: MlDsaRandomization,
+        rng: &mut impl getrandom::rand_core::TryCryptoRng,
+    ) -> Result<Vec<u8>, MlDsaError> {
+        if mode == MlDsaRandomization::Deterministic {
+            return Ok(self.sign_external_mu_deterministic(mu));
+        }
+        let representative = (*mu).into();
+        macro_rules! sign {
+            ($key:expr) => {
+                $key.expanded_key()
+                    .sign_mu_randomized(&representative, rng)
+                    .map(|signature| signature.encode().to_vec())
+            };
+        }
+        let signature = match self {
+            Self::MlDsa44(key) => sign!(key),
+            Self::MlDsa65(key) => sign!(key),
+            Self::MlDsa87(key) => sign!(key),
+        };
+        match signature {
+            Ok(bytes) => Ok(bytes),
+            Err(_) if mode == MlDsaRandomization::HedgePreferred => {
+                Ok(self.sign_external_mu_deterministic(mu))
+            }
+            Err(_) => Err(MlDsaError::RandomnessUnavailable),
+        }
+    }
+
+    /// Deterministic variant of [`Self::sign_external_mu`] for callers that
+    /// explicitly require deterministic signatures.
+    pub fn sign_external_mu_deterministic(&self, mu: &[u8; 64]) -> Vec<u8> {
         let mu = (*mu).into();
         macro_rules! sign {
             ($key:expr) => {
                 $key.expanded_key()
-                    .sign_mu_randomized(&mu, &mut getrandom::SysRng)
-                    .map(|signature| signature.encode().to_vec())
-                    .map_err(|_| MlDsaError::SigningFailed)
+                    .sign_mu_deterministic(&mu)
+                    .encode()
+                    .to_vec()
             };
         }
         match self {
@@ -990,6 +1097,35 @@ pub fn verify_ml_dsa(
             let signature = Signature::<$params>::try_from(signature)
                 .map_err(|_| MlDsaError::InvalidSignature)?;
             if key.verify_with_context(message, context, &signature) {
+                Ok(())
+            } else {
+                Err(MlDsaError::InvalidSignature)
+            }
+        }};
+    }
+    match parameter_set {
+        MlDsaParameterSet::MlDsa44 => verify!(MlDsa44),
+        MlDsaParameterSet::MlDsa65 => verify!(MlDsa65),
+        MlDsaParameterSet::MlDsa87 => verify!(MlDsa87),
+    }
+}
+
+/// Verify against a representative computed from the expected public key,
+/// context and message by the verifier, never one supplied by the signer.
+pub fn verify_ml_dsa_mu(
+    parameter_set: MlDsaParameterSet,
+    public_key: &[u8],
+    mu: &[u8; 64],
+    signature: &[u8],
+) -> Result<(), MlDsaError> {
+    macro_rules! verify {
+        ($params:ty) => {{
+            let encoded = EncodedVerifyingKey::<$params>::try_from(public_key)
+                .map_err(|_| MlDsaError::InvalidPublicKey)?;
+            let key = ::ml_dsa::VerifyingKey::<$params>::decode(&encoded);
+            let signature = Signature::<$params>::try_from(signature)
+                .map_err(|_| MlDsaError::InvalidSignature)?;
+            if key.verify_mu(&(*mu).into(), &signature) {
                 Ok(())
             } else {
                 Err(MlDsaError::InvalidSignature)
@@ -1403,6 +1539,78 @@ mod tests {
     }
 
     #[test]
+    fn streamed_pure_mu_matches_direct_ml_dsa() {
+        let message = vec![0x5a; 100_000];
+        for set in [
+            MlDsaParameterSet::MlDsa44,
+            MlDsaParameterSet::MlDsa65,
+            MlDsaParameterSet::MlDsa87,
+        ] {
+            let key = MlDsaPrivateKey::from_seed(set, [42; 32]);
+            let pk = key.public_key();
+            assert!(set.message_mu(&pk[1..], b"").is_err());
+            assert!(set.message_mu(&pk, &[1; 256]).is_err());
+            for (ctx, msg) in [(&[][..], &[][..]), (&[7; 255][..], message.as_slice())] {
+                let mut state = set.message_mu(&pk, ctx).unwrap();
+                for part in msg.chunks(137) {
+                    state.update(part);
+                }
+                let mu = state.clone().finalize();
+                let signature = key.sign_deterministic(msg, ctx).unwrap();
+                assert_eq!(key.sign_external_mu_deterministic(&mu), signature);
+                verify_ml_dsa_mu(set, &pk, &mu, &signature).unwrap();
+                state.update(b"x");
+                assert!(verify_ml_dsa_mu(set, &pk, &state.finalize(), &signature).is_err());
+                let mut other = set.message_mu(&pk, b"other").unwrap();
+                other.update(msg);
+                assert!(verify_ml_dsa_mu(set, &pk, &other.finalize(), &signature).is_err());
+                let randomized = key.sign_external_mu(&mu).unwrap();
+                verify_ml_dsa(set, &pk, msg, ctx, &randomized).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hash_ml_dsa_external_mu_matches_internal_signing() {
+        let hash = MlDsaPrehash::from_id(2).unwrap();
+        let digest = hash.digest(b"HashML-DSA");
+        let context = [0x5a; 255];
+        for parameters in [
+            MlDsaParameterSet::MlDsa44,
+            MlDsaParameterSet::MlDsa65,
+            MlDsaParameterSet::MlDsa87,
+        ] {
+            let key = MlDsaPrivateKey::from_seed(parameters, [7; 32]);
+            let public = key.public_key();
+            let mu = parameters
+                .prehash_mu(&public, &digest, &context, hash)
+                .unwrap();
+            let expected = key
+                .sign_prehash(&digest, &context, hash, MlDsaRandomization::Deterministic)
+                .unwrap();
+            assert_eq!(key.sign_external_mu_deterministic(&mu), expected);
+            let sig = key.sign_external_mu(&mu).unwrap();
+            verify_ml_dsa_prehash(parameters, &public, &digest, &context, &sig, hash).unwrap();
+            assert!(verify_ml_dsa_prehash(parameters, &public, &digest, b"", &sig, hash).is_err());
+            assert!(
+                parameters
+                    .prehash_mu(&public[1..], &digest, &context, hash)
+                    .is_err()
+            );
+            assert!(
+                parameters
+                    .prehash_mu(&public, &digest[1..], &context, hash)
+                    .is_err()
+            );
+            assert!(
+                parameters
+                    .prehash_mu(&public, &digest, &[0; 256], hash)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn external_mu_signatures_verify_against_the_original_message_and_context() {
         let shake256 = MlDsaPrehash::from_id(12).unwrap();
         for parameters in [
@@ -1479,6 +1687,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(signature, key.sign_deterministic(message, context).unwrap());
+        let mut state = key
+            .parameter_set()
+            .message_mu(&key.public_key(), context)
+            .unwrap();
+        state.update(message);
+        let mu = state.finalize();
+        assert_eq!(
+            key.sign_external_mu_with_rng(&mu, MlDsaRandomization::Randomized, &mut UnavailableRng),
+            Err(MlDsaError::RandomnessUnavailable),
+        );
+        for mode in [
+            MlDsaRandomization::HedgePreferred,
+            MlDsaRandomization::Deterministic,
+        ] {
+            assert_eq!(
+                key.sign_external_mu_with_rng(&mu, mode, &mut UnavailableRng)
+                    .unwrap(),
+                signature
+            );
+        }
     }
 
     #[test]
