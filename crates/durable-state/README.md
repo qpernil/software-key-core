@@ -45,8 +45,17 @@ Callers supply the path and encoder, or use `StatePersistence::start_with_writer
 to supply a durable writer for a batch of independent records. A successful
 writer completes every write represented by its snapshot before acknowledging
 the corresponding mutation epochs. A batch does not make multiple files an
-atomic transaction. Release runtime state locks before waiting for receipts or
-flushing.
+atomic transaction. Encoders may return any buffer implementing `AsRef<[u8]>`.
+The writer borrows that buffer and drops it before acknowledging the snapshot,
+including on error. Callers with sensitive data can return a zeroizing buffer.
+
+Check handle health under the state mutex before changing state and register
+the mutation before releasing the mutex. Release it before waiting for receipts,
+flushing, shutting down, or dropping the owner. Shutdown takes the same mutex
+to finish admitted transactions, then rejects new health checks, mutations and
+flushes with `BrokenPipe`. Previously issued receipts retain their normal
+durability semantics while the writer drains. Writer failures take precedence
+over the shutdown error.
 
 State formats, filenames, restoration and factory policy, mutation decisions,
 encryption, authorization, and device lifecycle belong to consumers. The crate
@@ -82,6 +91,7 @@ Tests cover concurrent no-overwrite publication, complete-image replacement,
 file permissions, partial-write and sync failures, temporary-file cleanup, and
 file/directory sync ordering. Unix tests also cover exclusive ownership,
 inherited-descriptor release, symlink rejection, batching, mutations during
-writes, immediate acknowledgements, failure propagation, and shutdown flushing.
+writes, immediate acknowledgements, failure propagation, shutdown flushing,
+and rejection of work during and after shutdown.
 These tests verify the publication protocol rather than every filesystem's
 behavior during physical power loss.

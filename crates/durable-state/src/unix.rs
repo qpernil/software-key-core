@@ -153,7 +153,9 @@ impl StoredError {
 }
 
 impl<T: Send + 'static> StatePersistence<T> {
-    pub fn start<E, F>(
+    /// The writer borrows the encoder's buffer, allowing callers to retain
+    /// zeroizing ownership through publication and on write failure.
+    pub fn start<E, B, F>(
         state: T,
         path: PathBuf,
         mode: PersistenceMode,
@@ -161,7 +163,8 @@ impl<T: Send + 'static> StatePersistence<T> {
         on_failure: F,
     ) -> io::Result<Self>
     where
-        E: Fn(&T) -> io::Result<Vec<u8>> + Send + 'static,
+        E: Fn(&T) -> io::Result<B> + Send + 'static,
+        B: AsRef<[u8]>,
         F: Fn() + Send + 'static,
     {
         Self::start_with_writer(
@@ -178,7 +181,7 @@ impl<T: Send + 'static> StatePersistence<T> {
     /// The writer must complete all writes represented by the encoded snapshot
     /// before returning success. A failure stops scheduling and fails outstanding
     /// receipts, just as with the built-in atomic single-file writer.
-    pub fn start_with_writer<E, W, F>(
+    pub fn start_with_writer<E, B, W, F>(
         state: T,
         mode: PersistenceMode,
         encode: E,
@@ -186,7 +189,8 @@ impl<T: Send + 'static> StatePersistence<T> {
         on_failure: F,
     ) -> io::Result<Self>
     where
-        E: Fn(&T) -> io::Result<Vec<u8>> + Send + 'static,
+        E: Fn(&T) -> io::Result<B> + Send + 'static,
+        B: AsRef<[u8]>,
         W: Fn(&[u8]) -> io::Result<()> + Send + 'static,
         F: Fn() + Send + 'static,
     {
@@ -228,12 +232,17 @@ impl<T> StatePersistence<T> {
         self.handle.flush()
     }
 
+    /// Finish admitted mutations and join the writer. Release the state
+    /// mutex before shutting down or dropping the owner.
     pub fn shutdown(mut self) -> io::Result<()> {
         self.request_stop();
         self.join()
     }
 
     fn request_stop(&self) {
+        // Serialize shutdown with callers that check health and register
+        // their mutation under the state mutex. Keep the writer's lock order.
+        let _state = lock(&self.handle.state);
         let mut schedule = lock(&self.handle.scheduling.state);
         schedule.stopping = true;
         schedule.force = true;
@@ -269,7 +278,7 @@ impl<T> StatePersistenceHandle<T> {
     /// mutex. Drop that state guard before waiting on the returned receipt.
     pub fn record_mutation(&self) -> io::Result<MutationReceipt> {
         let mut schedule = lock(&self.scheduling.state);
-        check_failure(&schedule)?;
+        check_running(&schedule)?;
         let mutation_epoch = schedule
             .mutation_epoch
             .checked_add(1)
@@ -295,7 +304,7 @@ impl<T> StatePersistenceHandle<T> {
     pub fn flush(&self) -> io::Result<()> {
         let target = {
             let mut schedule = lock(&self.scheduling.state);
-            check_failure(&schedule)?;
+            check_running(&schedule)?;
             let target = schedule.mutation_epoch;
             if schedule.persisted_epoch >= target {
                 return Ok(());
@@ -307,8 +316,10 @@ impl<T> StatePersistenceHandle<T> {
         wait_for_epoch(&self.scheduling, target)
     }
 
+    /// Check while holding the state mutex before beginning a transaction.
+    /// Already issued receipts remain valid while the writer drains.
     pub fn check_health(&self) -> io::Result<()> {
-        check_failure(&lock(&self.scheduling.state))
+        check_running(&lock(&self.scheduling.state))
     }
 }
 
@@ -326,14 +337,15 @@ impl MutationReceipt {
     }
 }
 
-fn run_persistence<T, E, W>(
+fn run_persistence<T, E, B, W>(
     state: Arc<Mutex<T>>,
     scheduling: &Scheduling,
     encode: &E,
     write: &W,
 ) -> io::Result<()>
 where
-    E: Fn(&T) -> io::Result<Vec<u8>>,
+    E: Fn(&T) -> io::Result<B>,
+    B: AsRef<[u8]>,
     W: Fn(&[u8]) -> io::Result<()>,
 {
     loop {
@@ -345,7 +357,8 @@ where
             let snapshot_epoch = lock(&scheduling.state).mutation_epoch;
             (encode(&state)?, snapshot_epoch)
         };
-        write(&encoded)?;
+        write(encoded.as_ref())?;
+        drop(encoded);
 
         let mut schedule = lock(&scheduling.state);
         schedule.persisted_epoch = snapshot_epoch;
@@ -410,6 +423,17 @@ fn wait_for_epoch(scheduling: &Scheduling, target: u64) -> io::Result<()> {
             .changed
             .wait(schedule)
             .unwrap_or_else(|error| error.into_inner());
+    }
+    Ok(())
+}
+
+fn check_running(schedule: &ScheduleState) -> io::Result<()> {
+    check_failure(schedule)?;
+    if schedule.stopping {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "state persistence is shutting down",
+        ));
     }
     Ok(())
 }
@@ -630,6 +654,55 @@ mod tests {
         assert!(handle.record_mutation().is_err());
         assert!(persistence.shutdown().is_err());
         assert!(failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn shutdown_rejects_new_work_while_draining_accepted_receipts() {
+        for mode in [
+            PersistenceMode::Immediate,
+            PersistenceMode::Batched(Duration::from_secs(30)),
+        ] {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let persistence = StatePersistence::start_with_writer(
+                42_u64,
+                mode,
+                |value| Ok(value.to_be_bytes()),
+                move |bytes| {
+                    assert_eq!(bytes, 42_u64.to_be_bytes());
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            let handle = persistence.handle();
+            let receipt = handle.record_mutation().unwrap();
+            let shutdown = thread::spawn(move || persistence.shutdown());
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (schedule, _) = handle
+                .scheduling
+                .changed
+                .wait_timeout_while(
+                    lock(&handle.scheduling.state),
+                    Duration::from_secs(5),
+                    |state| !state.stopping,
+                )
+                .unwrap();
+            assert!(schedule.stopping);
+            drop(schedule);
+            assert_eq!(
+                handle.check_health().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert!(handle.record_mutation().is_err());
+            assert!(handle.flush().is_err());
+            release_tx.send(()).unwrap();
+            shutdown.join().unwrap().unwrap();
+            receipt.wait().unwrap();
+            assert!(handle.record_mutation().is_err());
+        }
     }
 
     #[test]
