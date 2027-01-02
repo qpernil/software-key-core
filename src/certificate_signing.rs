@@ -5,7 +5,9 @@
 //! validity policy, serial-number policy, and trust decisions.
 
 use crate::{
-    post_quantum::ml_dsa_public_key_info,
+    composite_ml_dsa::{self, CompositeMlDsaPrivateKey},
+    digest::HashAlgorithm,
+    post_quantum::{MlDsaRandomization, ml_dsa_public_key_info},
     software_signing::{
         EcCurve, EdwardsCurve, SignatureScheme, SoftwarePublicKey, SoftwareSigningKey,
     },
@@ -34,11 +36,16 @@ impl std::fmt::Display for X509SigningError {
 
 impl std::error::Error for X509SigningError {}
 
-/// An X.509-compatible signer backed by a [`SoftwareSigningKey`].
+/// An X.509 signer backed by a software signing key or a composite key.
 pub struct CertificateSigner {
-    key: SoftwareSigningKey,
+    key: CertificateKey,
     verifying_key: CertificateVerifyingKey,
-    scheme: SignatureScheme,
+}
+
+enum CertificateKey {
+    Standard(SoftwareSigningKey, SignatureScheme),
+    EcdsaSha256(SoftwareSigningKey, EcCurve),
+    Composite(CompositeMlDsaPrivateKey),
 }
 
 impl CertificateSigner {
@@ -54,9 +61,31 @@ impl CertificateSigner {
             }
         };
         Ok(Self {
-            key: key.clone(),
+            key: CertificateKey::Standard(key.clone(), scheme),
             verifying_key: CertificateVerifyingKey(subject_public_key_info(&public_key)?),
-            scheme,
+        })
+    }
+
+    /// Select ECDSA with SHA-256 independently of the curve's default digest.
+    pub fn ecdsa_sha256(key: &SoftwareSigningKey) -> Result<Self, X509SigningError> {
+        let SoftwareSigningKey::Ec(ec) = key else {
+            return Err(X509SigningError);
+        };
+        Ok(Self {
+            key: CertificateKey::EcdsaSha256(key.clone(), ec.curve()),
+            verifying_key: CertificateVerifyingKey(subject_public_key_info(&key.public_key())?),
+        })
+    }
+
+    /// Use the RFC 10073 suite's signature algorithm with an empty context.
+    pub fn from_composite(key: &CompositeMlDsaPrivateKey) -> Result<Self, X509SigningError> {
+        let spki = composite_ml_dsa::public_key_info(key.construction(), &key.public_key())
+            .map_err(|_| X509SigningError)?;
+        Ok(Self {
+            key: CertificateKey::Composite(key.clone()),
+            verifying_key: CertificateVerifyingKey(
+                SubjectPublicKeyInfoOwned::from_der(&spki).map_err(|_| X509SigningError)?,
+            ),
         })
     }
 }
@@ -81,7 +110,17 @@ impl Keypair for CertificateSigner {
 
 impl DynSignatureAlgorithmIdentifier for CertificateSigner {
     fn signature_algorithm_identifier(&self) -> spki::Result<AlgorithmIdentifierOwned> {
-        let (oid, parameters) = match self.scheme {
+        let scheme = match &self.key {
+            CertificateKey::Standard(_, scheme) => *scheme,
+            CertificateKey::EcdsaSha256(..) => {
+                return Ok(AlgorithmIdentifierOwned {
+                    oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
+                    parameters: None,
+                });
+            }
+            CertificateKey::Composite(_) => return Ok(self.verifying_key.0.algorithm.clone()),
+        };
+        let (oid, parameters) = match scheme {
             SignatureScheme::EcdsaP224Sha224 => {
                 (ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.1"), None)
             }
@@ -127,11 +166,28 @@ impl Signer<CertificateSignature> for CertificateSigner {
         &self,
         message: &[u8],
     ) -> core::result::Result<CertificateSignature, signature::Error> {
-        let signature = self
-            .key
-            .sign_message(self.scheme, message)
-            .map_err(|_| signature::Error::new())?;
-        let encoded = if let Some(curve) = self.scheme.ec_curve() {
+        let (signature, curve) = match &self.key {
+            CertificateKey::Standard(key, scheme) => {
+                (key.sign_message(*scheme, message), scheme.ec_curve())
+            }
+            CertificateKey::EcdsaSha256(key, curve) => {
+                let digest = HashAlgorithm::Sha256.digest(message);
+                // ECDSA takes the leftmost 224 bits for P-224.
+                let digest = &digest[..digest.len().min(curve.field_bytes())];
+                (
+                    key.sign_prehash(curve.signature_scheme(), digest),
+                    Some(*curve),
+                )
+            }
+            CertificateKey::Composite(key) => {
+                return key
+                    .sign(message, &[], MlDsaRandomization::Randomized)
+                    .map(CertificateSignature)
+                    .map_err(|_| signature::Error::new());
+            }
+        };
+        let signature = signature.map_err(|_| signature::Error::new())?;
+        let encoded = if let Some(curve) = curve {
             signature
                 .to_ecdsa_der(curve)
                 .map_err(|_| signature::Error::new())?
@@ -290,6 +346,54 @@ mod tests {
         key.public_key()
             .verify_message(SignatureScheme::EcdsaP256Sha256, message, &raw)
             .unwrap();
+    }
+
+    #[test]
+    fn explicit_ecdsa_sha256_uses_the_same_digest_across_curves() {
+        let message = b"certificate body";
+        for curve in [
+            EcCurve::P224,
+            EcCurve::P256,
+            EcCurve::P384,
+            EcCurve::P521,
+            EcCurve::Secp256k1,
+            EcCurve::BrainpoolP256,
+            EcCurve::BrainpoolP384,
+            EcCurve::BrainpoolP512,
+        ] {
+            let key = SoftwareSigningKey::generate_for_kind(KeyKind::Ec(curve)).unwrap();
+            let signer = CertificateSigner::ecdsa_sha256(&key).unwrap();
+            assert_eq!(
+                signer.signature_algorithm_identifier().unwrap().oid,
+                ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2")
+            );
+            let signature: CertificateSignature = signer.try_sign(message).unwrap();
+            let raw = ecdsa_signature_from_der(&signature.0, curve.field_bytes()).unwrap();
+            key.public_key()
+                .verify_prehash(
+                    curve.signature_scheme(),
+                    &HashAlgorithm::Sha256.digest(message),
+                    &raw,
+                )
+                .unwrap();
+        }
+        let ed =
+            SoftwareSigningKey::generate_for_kind(KeyKind::Edwards(EdwardsCurve::Ed25519)).unwrap();
+        assert!(CertificateSigner::ecdsa_sha256(&ed).is_err());
+    }
+
+    #[test]
+    fn composite_certificate_signatures_use_the_suite_oid_and_empty_context() {
+        for suite in composite_ml_dsa::CompositeMlDsaConstruction::ALL {
+            let key = CompositeMlDsaPrivateKey::generate(suite).unwrap();
+            let signer = CertificateSigner::from_composite(&key).unwrap();
+            let algorithm = signer.signature_algorithm_identifier().unwrap();
+            assert_eq!(algorithm.oid, suite.oid());
+            assert!(algorithm.parameters.is_none());
+            let message = b"certificate body";
+            let signature: CertificateSignature = signer.try_sign(message).unwrap();
+            composite_ml_dsa::verify(suite, &key.public_key(), message, &[], &signature.0).unwrap();
+        }
     }
 
     #[test]

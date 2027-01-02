@@ -186,8 +186,12 @@ and nonempty contexts and rejection of corruption in either signature.
 
 The optional `x509-signing` feature provides standard SubjectPublicKeyInfo
 projection and X.509 certificate-signing adapters for software keys, including
-ML-DSA certificate signatures. Callers
-retain certificate profiles, names, extensions, validity, serial-number policy,
+ML-DSA certificate signatures. `CertificateSigner::from_key` uses each EC
+curve's default digest. Protocols that require ECDSA with SHA-256 across
+curves can select `CertificateSigner::ecdsa_sha256` explicitly.
+`CertificateSigner::from_composite` signs with the RFC 10073 suite's OID,
+an empty context and randomized ML-DSA.
+Callers retain certificate profiles, names, extensions, validity, serial-number policy,
 and protocol error mapping. The separate `x509-validation` feature provides
 strict certificate parsing, signature verification, and certificate-chain
 validation. Trust is supplied explicitly as CA certificates or a P-256 CA public
